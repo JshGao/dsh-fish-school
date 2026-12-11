@@ -1,0 +1,33 @@
+{
+  "name": "@local/dsh-fish-school",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "鱼群战术：主控代理切分任务、按需创建专属子代理 preset、派发并审查，从而把大任务交给一整个鱼群完成。",
+  "exports": {
+    ".": "./index.js",
+    "./tools": "./tools/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./worker": "./worker/index.js"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "tools",
+    "worker",
+    "prompts",
+    "skills",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

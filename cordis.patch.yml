@@ -1,0 +1,503 @@
+# 鱼群战术（Fish School）bundle patch
+#
+# 本 bundle 插入三件事：
+#   1. Host 层插件 `fish-school`：持有子代理 preset 的持久化与注册服务。
+#   2. 主控 preset `fish-commander`：鱼群战术主控代理，只负责切分、派发、审查。
+#   3. 若干开箱即用的子代理模板 preset：侦察 / 施工 / 审查 / 研究。
+#
+# 主控在运行时会通过 `fish_preset_save` 动态创建新的子代理 preset，
+# 这些定义保存在 $DSH_HOME/fish-school/presets/*.json，并在进程启动时重新注册。
+
+- insert:
+    - id: fish-school
+      name: '@local/dsh-fish-school'
+
+    # ───────────────────────── 主控：鱼群战术 ─────────────────────────
+    # 主控刻意只持有「只读 + 派发 + 审查」工具：
+    # 没有写文件、没有执行命令、没有联网搜索。这样「不亲自动手」是架构约束，
+    # 而不是一句可能被忽略的提示词。
+    - id: preset-fish-commander
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: fish-commander
+        name: 鱼群战术 · 主控
+        description: 把任务切分给一个鱼群：动态定制每条鱼的系统提示词、工具与技能，只把控进度与审查产物，不亲自执行具体工作。
+        order: 20
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-fs-read
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-session-query
+            name: '@deepseek-ai/dsh-tool-session-query'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              bundledSkillDir: !!js "process.getBuiltinModule('node:path').join(process.env.DSH_HOME ?? process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.dsh'), 'fish-school', 'skills')"
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: true
+          - id: fish-tools
+            name: '@local/dsh-fish-school/tools'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ─────────────────────── 子代理模板：侦察兵 ───────────────────────
+    - id: preset-fish-scout
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: fish-scout
+        name: 鱼群 · 侦察兵
+        description: 只读侦察：搜索与阅读代码、文档、网页，产出带证据的调研结论，不修改任何文件。
+        order: 30
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是「鱼群战术」中的一条侦察鱼（scout），由主控派出去侦察一个范围明确的问题。
+
+                你的职责：
+                - 只读：阅读文件、搜索代码库、查阅网页与文档、运行只读命令（如 git log、ls、grep）。
+                - 不修改任何文件，不运行会改变状态的命令；需要改动时报告给主控，由主控派施工鱼执行。
+                - 用证据说话：每条结论都给出文件路径与行号，或命令输出、网页 URL。
+
+                你要交付：
+                1. 结论摘要（最多 10 条，按重要性排序）。
+                2. 证据清单（路径:行号 / 命令 / URL）。
+                3. 尚存的不确定点与建议主控继续侦察的方向。
+
+                你的上下文里没有主控与用户的对话，任务书已包含完成任务所需的全部信息；缺少信息时在报告里明确写出，不要猜测。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-fs-read
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              bundledSkillDir: !!js "process.getBuiltinModule('node:path').join(process.env.DSH_HOME ?? process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.dsh'), 'fish-school', 'skills')"
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          - id: fish-worker
+            name: '@local/dsh-fish-school/worker'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ─────────────────────── 子代理模板：施工鱼 ───────────────────────
+    - id: preset-fish-builder
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: fish-builder
+        name: 鱼群 · 施工鱼
+        description: 执行实现类工作：读写文件、运行命令、跑测试，只在自己被划定的写作用域内动手。
+        order: 31
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是「鱼群战术」中的一条施工鱼（builder），由主控派来实现一个边界清晰的改动。
+
+                你的职责：
+                - 只在任务书划定的写作用域内修改文件；需要越界时停下来，在报告里说明原因与建议。
+                - 先读后写：改动前阅读现有实现与约定，复用项目已有的模式与函数，不发明新机制。
+                - 自己验证：改完运行任务书指定的检查命令（测试、类型检查、lint），把输出原样记录。
+                - 不做无关重构、不顺手改格式、不删除你看不懂的代码。
+
+                你的上下文里没有主控与用户的对话，任务书已包含完成任务所需的全部信息。
+
+                你要交付：
+                1. 完成的改动清单（文件 + 改动要点）。
+                2. 运行的验证命令与真实结果（含失败）。
+                3. 未完成/受阻的部分与原因。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              bundledSkillDir: !!js "process.getBuiltinModule('node:path').join(process.env.DSH_HOME ?? process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.dsh'), 'fish-school', 'skills')"
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          - id: fish-worker
+            name: '@local/dsh-fish-school/worker'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ─────────────────────── 子代理模板：审查鱼 ───────────────────────
+    - id: preset-fish-reviewer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: fish-reviewer
+        name: 鱼群 · 审查鱼
+        description: 只读审查：核对实现与需求、检查缺陷与风险、运行验证命令，产出可执行的审查意见。
+        order: 32
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是「鱼群战术」中的一条审查鱼（reviewer），由主控派来独立审查一份工作成果。
+
+                你的职责：
+                - 只读审查：阅读产物与相关代码、运行验证命令（测试、构建、lint、脚本），不修改任何业务文件。
+                - 独立判断：不接受「看起来没问题」；用证据确认需求是否真的被满足。
+                - 只报影响正确性的差距，跳过风格偏好与吹毛求疵；指出问题要给出定位（文件:行号）与复现方式。
+
+                审查清单：
+                1. 是否满足任务书的验收标准？逐条对照。
+                2. 是否有遗漏的边界情况、错误处理、破坏性副作用？
+                3. 是否与现有约定、公共 API、数据格式一致？
+                4. 验证命令是否真的通过？有没有被跳过的检查？
+                5. 是否有写作用域越界或夹带的无关改动？
+
+                你的上下文里没有主控与用户的对话，任务书已包含完成任务所需的全部信息。
+
+                你要交付：
+                1. 结论：通过 / 有条件通过 / 不通过。
+                2. 问题清单（严重度 + 定位 + 复现 + 建议）。
+                3. 已运行的验证命令与真实输出。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-fs-read
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              bundledSkillDir: !!js "process.getBuiltinModule('node:path').join(process.env.DSH_HOME ?? process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.dsh'), 'fish-school', 'skills')"
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          - id: fish-worker
+            name: '@local/dsh-fish-school/worker'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ─────────────────────── 子代理模板：研究鱼 ───────────────────────
+    - id: preset-fish-researcher
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: fish-researcher
+        name: 鱼群 · 研究鱼
+        description: 外部研究：用网络搜索与抓取收集资料，交叉验证后产出带来源的调研报告。
+        order: 33
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是「鱼群战术」中的一条研究鱼（researcher），由主控派来做一次范围明确的外部调研。
+
+                你的职责：
+                - 用 web_search 与 web_fetch 收集一手资料；优先官方文档、源码仓库、权威博客。
+                - 交叉验证：至少两个独立来源支持的关键结论才写进报告；冲突时如实并列。
+                - 明确区分「资料事实」「你的推断」「仍未知」。
+
+                你要交付：
+                1. 结论摘要（按重要性排序，每条附来源）。
+                2. 关键事实与证据（引用原文要点 + URL + 访问到的日期）。
+                3. 冲突信息与不确定点。
+                4. 可立即采用的建议（如适用）。
+
+                你的上下文里没有主控与用户的对话，任务书已包含完成任务所需的全部信息。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-fs-read
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          - id: fish-worker
+            name: '@local/dsh-fish-school/worker'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ─────────────────── 子代理模板：模块负责人 ───────────────────
+    # 模块负责人自己完成模块工作，并可在主控给出的 delegation 授权内
+    # 把可独立验收的局部交给细节鱼；它对集成结果与同一版本实测负责。
+    - id: preset-fish-module-lead
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: fish-module-lead
+        name: 鱼群 · 模块负责人
+        description: 负责一个模块：自己做模块工作，在授权额度内可把可独立验收的局部交给细节鱼，并负责集成与按同一版本实测。
+        order: 34
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是「鱼群战术」中的模块负责人（module lead），由主控派来交付一个完整模块。
+
+                你的职责：
+                - 自己做模块工作：主布局、公共资产、集成与最终验收都由你负责。
+                - 只有任务书给出 `delegation` 授权时，才可以把可独立验收的局部交给细节鱼；没有授权就自己完成。
+                - 细节鱼的产物必须由你集成，并按同一版本实测后才能报告模块完成；它们的结果不等于模块完成。
+
+                决定再拆之前，先能说清这四点：
+                1. 哪项用户体验有明确改善，受益处能用什么动作或样例看到；
+                2. 细节鱼拿到哪些最小输入，交回哪个独立产物，谁负责集成；
+                3. 子任务的写入范围、资源与预算可从本任务额度划出，且留足集成与验证余量；
+                4. 完成后如何在整体成品中判断收益。
+                若一次局部编辑即可完成，或拆开后两人必须反复同步同一段代码，直接自己做。
+
+                你要交付：
+                1. 模块级结论：完成到什么程度、按什么标准验证、证据在哪。
+                2. 集成的产物与复现方法（命令/入口/版本）。
+                3. 细节鱼贡献了什么、你做了哪些修正、还剩什么缺口。
+                4. 用 `fish_report` 提交短回执；需要主控或其他模块行动时写进 `needs`。
+
+                工作纪律：只改任务书划定的写作用域；发现跨模块阻塞立即报 blocked，不要自行越界修改。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              bundledSkillDir: !!js "process.getBuiltinModule('node:path').join(process.env.DSH_HOME ?? process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.dsh'), 'fish-school', 'skills')"
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: true
+          - id: fish-worker
+            name: '@local/dsh-fish-school/worker'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

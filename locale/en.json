@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Fish School",
+    "description": "A commander agent splits work across a school of purpose-built subagents. For each subtask it composes a preset on the fly (its own system prompt, tools, and skills), dispatches it with a structured task brief, and keeps a task ledger with versioned requirements, hard budgets, and short receipts; managed second-level delegation, read-only enforcement, and independent acceptance are built in."
+  }
+}
