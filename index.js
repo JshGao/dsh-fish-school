@@ -6,6 +6,7 @@
  * `@deepseek-ai` 生态包一律通过 `ctx` 服务访问，而不是 import。
  */
 
+import { installToolIsolation } from './lib/tool-scope.js'
 import { FishSchoolService, validateConfig } from './lib/service.js'
 
 export const name = 'fish-school'
@@ -19,6 +20,7 @@ export function apply(ctx, config = {}) {
   const settings = validateConfig(config)
   const service = new FishSchoolService(ctx, settings)
   ctx.provide('fishSchool', service)
+  ctx.inject(['agents', 'agentPresets', 'tools'], installToolIsolation)
   // 插件卸载时注销本服务注册的全部子代理 preset，避免 HMR 后重复 id。
   ctx.effect(() => () => service.stop(), 'fish-school.stop')
   // 持久化预设的加载失败不应阻断插件挂载：问题会进入 fish_catalog 的 problems。

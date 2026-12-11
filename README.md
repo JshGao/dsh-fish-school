@@ -1,113 +1,70 @@
-# 鱼群战术（Fish School）
+# 鱼群战术 · Fish School
 
-一个 DeepSeek Harness 插件：**主控代理不亲自干活，而是把任务切成子任务，为每个子任务动态定制一条专属子代理（preset），派发、监督、审查、汇总。**
+DeepSeek Harness 的多代理预设。主控把用户目标拆成可验收的任务，工人负责调查、制作和验证，模块负责人可以在授权内继续拆分。内置角色和自建角色共用任务台账。当前版本为 0.3.0。
 
-## 为什么
+## 在 DSH 中使用
 
-单代理受上下文长度与注意力限制：任务一大、信息一多，实现与验证都会变差。同时，不同子任务需要的系统提示词、工具、技能往往完全不同（侦察要只读、施工要读写+命令、审查要干净上下文、研究要联网）。
+把 `@local/dsh-fish-school` 加入 profile 的 `dsh.profile.bundles`，重启 DSH 并选择 `fish-commander` 开始会话。已链接本仓库的 profile 在重启时会读取更新的插件与 bundle 配置。需要模块负责人再派一级时，宿主的 `subagent.maxDepth` 至少为 2。Native 与 PTC 共用同一套派工和权限检查。
 
-DSH 自带 preset 机制可以组合不同的提示词与工具，但它是静态的：会话开始前选一个，运行中不能按子任务动态生成。鱼群战术补上了这一层。
+## 工具与角色
 
-## 它是什么
+| 角色 | 鱼群工具 | 用途 |
+| --- | --- | --- |
+| 主控 | `fish_catalog`、`fish_preset_get/save/delete`、`fish_plan`、`fish_deploy`、`fish_crew`、`fish_guide` | 选角、登记需求、派工、查看变化、指导直属任务 |
+| 工人 | `fish_report` | 提交阶段证据或最终回执 |
+| 侦察鱼 | 工人工具加 `fish_probe` | 查看当前目录和指定路径的存在性、类型、大小 |
+| 获得委派授权的工人 | 工人工具加 `fish_deploy`、`fish_crew`、`fish_guide` | 派细节任务、查看自己的子树并负责集成 |
 
-插件插入三部分：
+DSH 按会话组装工具目录。鱼群角色保留其预设显式挂载的文件、检索等宿主工具。部署全局工具从鱼群会话的可继承目录中过滤掉。普通预设保留自己的工具，鱼群工具只在挂载鱼群入口的预设注册。工人的派工工具还需要本次任务的授权。中文说明、字段注释和调用卡片属于插件，函数名及参数键保留稳定的机器标识。PTC 的 `run_code` 用于调用本步已获准的工具。
 
-1. **主控 preset `fish-commander`（鱼群战术 · 主控）**：只有只读与调度工具，没有写文件、执行命令、联网搜索工具——「不亲自动手」是架构约束。
-2. **Host 服务 `fishSchool`**：
-   - 管理子代理 preset 的创建、持久化与注册（`$DSH_HOME/fish-school/presets/*.json`）；
-   - 维护**按根会话分区的任务台账**（父子关系、需求表、写作用域、预算用量、回执、验收状态），落盘到 `$DSH_HOME/fish-school/roots/<root>/ledger.json`，进程重启后可恢复；
-   - 派发时做写作用域冲突拒绝、预算划转、深度与委派授权校验；
-   - 通过 `tools/pre-execute` 守卫做**只读拦截**与**工具调用预算硬限**；
-   - 消费子代理结果、生成/保存回执，并唤醒等待中的主控。
-3. **子代理预设**：`fish-scout` 侦察（真只读）、`fish-builder` 施工、`fish-reviewer` 审查（可执行验证命令）、`fish-researcher` 研究（联网）、`fish-module-lead` 模块负责人（可受管二级派工）。
+`fish-scout` 适合只读侦察，`fish-researcher` 适合查证外部材料，`fish-builder` 负责制作，`fish-reviewer` 可以执行验证命令，`fish-module-lead` 负责模块集成。可执行操作取自 DSH 实际挂载的工具。新建角色用最少的能力组合，`env-read` 提供只读探测。旧预设的 `bash-readonly` 继续提供只读文件工具，`workflow` 和 `delegate` 通过任务书授权使用受管派工。
 
-主控在运行中通过工具动态创建更多专属鱼，例如「只改 `src/auth/**` 的认证模块施工鱼」。
+## 一份可执行的任务书
 
-## 用法
+```json
+{
+  "fish": [{
+    "preset": "fish-builder",
+    "contract_version": 3,
+    "request_key": "csv-export-v1",
+    "objective": "从现有导出入口生成包含表头的 CSV",
+    "required_actions": ["read", "write", "exec"],
+    "inputs": ["现有导出接口约定和样例数据"],
+    "read_scope": ["fixtures/export"],
+    "write_scope": ["src/export", "tests/export"],
+    "acceptance": ["从默认入口导出的字段顺序与样例一致", "相关回归测试通过"],
+    "limits": {"tool_calls": 35, "images": 0, "wall_minutes": 15}
+  }]
+}
+```
 
-1. 新建会话时选择 **鱼群战术 · 主控**（preset 选择器里）。
-2. 提出任务。主控会：
-   - `fish_plan` 把用户原话登记为版本化需求表；
-   - `fish_catalog` 查看现有 preset、可用能力与宿主深度上限；
-   - 需要时 `fish_preset_save` 创建专属鱼；
-   - `fish_deploy` 用结构化任务书派发（v2：`request_key` 去重、`requirement_refs` 需求引用、`limits` 精确预算、`delegation` 委派授权）；
-   - `fish_crew({ wait: true, since_revision })` 等待短回执（完整回执可 `read` 返回的路径）；
-   - 派审查鱼按同一版本需求验收；
-   - 汇总交付。
+- 新任务使用契约 3，必填 `request_key` 和 `required_actions`。启动前会核对实际操作，声明写入还需填写 `write_scope`。同一父任务重复提交同一键返回原任务，修改任务书后应使用新键。已有 v1、v2 调用仍可使用。
+- `fish_plan` 保存需求版本。任务书使用 `requirement_refs` 引用，台账记录实际派发的版本。契约 3 的 `depends_on` 等待相应任务结束并提交完成回执。未就绪会返回原因，调用方收到上游变化后重试。
+- `read_scope` 为本任务需要保持稳定的输入，`write_scope` 为写入范围。支持文件、目录和末尾的 `/**`。同一 DSH 进程的已加载台账在派工时检查实际路径和独占资源。读者可以共享，上游交回范围后下游才可开工。文件写入及编辑在调用时还会检查本任务及细节鱼的权限。
+- `delegation` 需要 `max_children` 和 `allowed_presets`。可选的 `levels` 默认 1。确需多层拆分时由上级显式增大，转授的层数逐级减少，角色白名单只能缩小，并受宿主深度上限约束。子任务从父任务剩余额度中划拨工具与读图次数，子任务结束后返还未用部分。父级截止时间同样约束子任务。负责人须等直属任务结束，再集成、验证并提交完成回执。
+- 范围约束直接覆盖受管派工和显式文件写入工具。Shell 命令、PTC 程序本身及外部进程的文件副作用由宿主沙箱和工作区策略约束。按工具目录隔离角色与操作系统级文件隔离是两个层面的控制。
 
-## 工具
+## 监督和交接
 
-### 主控工具（`@local/dsh-fish-school/tools`）
+首次用 `fish_crew({})` 获取快照，再次调用自动续读变化。需要重建全貌时用 `snapshot:true`。也可用本次**读取**返回的 `revision` 续读。比如 `fish_crew({since_revision:12, wait:true, focus:["task-2"]})` 返回变化任务和关注项。无关注项且等待超时时，任务数组为空。计数和阻塞详情仅取调用者可见的任务。
 
-| 工具 | 作用 |
-|---|---|
-| `fish_plan` | 登记/更新版本化需求表（ID、性质、用户动作、判定口径、证据类型） |
-| `fish_catalog` | 能力、现有 preset、技能的全景目录（含不可用标记与宿主深度上限） |
-| `fish_preset_get` | 某个 preset 的完整定义（persona / 插件 / 激活状态） |
-| `fish_preset_save` | 创建或更新一条鱼的 preset（persona、capabilities、skills、model） |
-| `fish_preset_delete` | 删除鱼群自建的 preset |
-| `fish_deploy` | 按结构化任务书派发一批鱼（v1/v2 契约、去重、需求引用、精确预算、委派授权） |
-| `fish_crew` | 查看任务台账与回执；`wait: true` 按修订号等待变化 |
+每项都展示实际耗时、上限、剩余工作和读图额度，以及最近活动。墙钟到期后拒绝新的工作调用，已经启动的命令按宿主规则结算。回执通道仍可用。用 `fish_guide` 的 `handoff` 请求直属任务保存证据、提交回执。工人也可主动使用 `fish_report({stage:"checkpoint", ...})` 保存阶段进度。异常结束且缺少最终回执时，台账标为 `unreported`，并保留已有阶段证据和宿主诊断。
 
-### 子代理工具（`@local/dsh-fish-school/worker`）
+## 配置与持久化
 
-| 工具 | 作用 |
-|---|---|
-| `fish_report` | 提交短回执（outcome ≤200 字摘要、≤3 证据引用、needs） |
-| `fish_crew` | 查看自己与后代任务（模块负责人监督细节鱼） |
-| `fish_deploy` | 受管二级派工：仅在任务书给出 `delegation` 授权时可用 |
+| Host 插件字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `stateDir` | `$DSH_HOME/fish-school` | 自建预设、每个根会话的台账和回执 |
+| `bundledSkillsDir` | `<stateDir>/skills` | 启动时同步内置技能 |
+| `presetPrefix` / `orderBase` | `fish-` / `100` | 自建预设的命名与排序 |
+| `deployProvider` / `maxFishPerDeploy` | `spawn` / `6` | 执行提供方及单批上限 |
+| `maxDepth` | 宿主值 | 和宿主上限取较小值 |
+| `waitTimeoutMs` / `maxWaitTimeoutMs` | `30000` / `300000` | 台账等待的默认和最长时长 |
+| `inputWarningTokens` / `inputHandoffTokens` | `32000` / `64000` | 单步输入提醒与交接提示 |
+| `managed` / `delivery` / `reportContract` | `true` / `caller` / `true` | 受管派工、结果投递方式、任务书回报约定 |
 
-另复用 DSH 自带的 `list_agents`、`wait_agent`、`send_message`、`interrupt_agent`、`session_trace`/`session_event_read`、`todo_write`、`ask_user_question`、`present`。
+## 验证
 
-## 受管契约（v2）
+`node --test test/unit.test.mjs` 运行离线流程回归。`DSH_TEST_INSTALL` 设为已安装的 `@deepseek-ai/dsh/package.json` 绝对路径后，运行 `node --test test/dsh-runtime.test.mjs`。集成测试在临时 profile 中分别启动 Native 和 PTC，检查真实会话的权限、中文工具契约和工具调用，无需模型账户。
 
-- **需求表**：`fish_plan` 登记；同一 ID 内容变化产生新版本，旧版本保留。任务书通过 `requirement_refs` 引用，施工与审查看到同一版本。
-- **任务台账**：每次派工有稳定 `task_id`、父子关系、深度、实际 cwd、写作用域、预算用量、回执与验收状态；`request_key` 去重。
-- **短回执**：子代理调用 `fish_report` 提交（≤200 字），完整回执落盘到 `roots/<root>/receipts/`，台账只存摘要与路径。未提交回执的任务记为 `unreported`，不会误判为完成。
-- **预算**：`limits.tool_calls` / `images` / `wall_minutes` 由宿主计量；工作调用在 dispatch 前扣减，超限直接拒绝并提示提交 `partial` 回执。协调工具（`fish_report`、`fish_crew`、`todo_write` 等）不计入预算。
-- **写作用域**：同批与跨批冲突在派发前拒绝；子任务范围必须落在父任务范围内；范围划出后父级不能再写该子范围，直到细节鱼结束。
-- **受管二级派工**：主控给模块负责人 `delegation: { max_children, allowed_presets }`；模块负责人可在授权内再派细节鱼（宿主 `subagent.maxDepth` 需 ≥ 2），并负责集成与按同一版本实测。
-- **只读任务**：`write_scope` 为空的任务会被运行时拒绝写文件工具。侦察鱼没有执行命令能力；需要跑验证的审查鱼保留受控 `bash`，但其写入无法被路径级约束，靠写作用域纪律与事后审查。
-- **输入观测**：记录每条鱼的单步输入峰值；超过 32k 标记提醒、超过 64k 标记「建议阶段交接」（仅观测，不阻塞）。可在 `fish_crew` 视图看到。
-- **重启恢复**：台账落盘；重启后仍处于 running 但没有存活子会话的任务标记为 `interrupted`。
-
-## 配置
-
-Host 插件行 `fish-school` 支持：
-
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `stateDir` | `$DSH_HOME/fish-school` | 持久化目录（preset、台账、回执、技能） |
-| `presetPrefix` | `fish-` | 自建 preset 的 id 前缀 |
-| `orderBase` | `100` | 新 preset 在 roster 中的排序 |
-| `deployProvider` | `spawn` | 派发使用的 subagent provider |
-| `maxFishPerDeploy` | `6` | 单次派发上限 |
-| `bundledSkillsDir` | `<stateDir>/skills` | `fish-school`、`fish-worker` 技能目录 |
-| `managed` | `true` | 受管模式：结构化回执 + 等待入口；`false` 回退旧行为（parent 投递、文本回执） |
-| `delivery` | `caller` | 受管派发的投递方式；`parent` 保留宿主原生完成通知 |
-| `maxDepth` | 宿主值 | 显式深度上限（与宿主值取较小者） |
-| `waitTimeoutMs` / `maxWaitTimeoutMs` | `30000` / `300000` | `fish_crew` 等待的默认/最大时长 |
-| `inputWarningTokens` / `inputHandoffTokens` | `32000` / `64000` | 单步输入提醒/交接建议阈值 |
-| `reportContract` | `true` | 是否在任务书附加回报契约 |
-
-## 已验证
-
-- 单元测试（19 项）：能力编译、规格校验、任务书 v1/v2 渲染、持久化、注册/回滚、台账、去重、需求版本、回执、等待、写作用域、预算守卫、只读拦截、委派授权、深度/范围/预算校验。
-- Headless 端到端（独立测试 profile，真实模型）：
-  - v2 台账与回执：需求表 → 派工 → `fish_crew` 等待 → `fish_report` 短回执 → 完整回执引用；
-  - 权限与预算：只读任务写文件被运行时拒绝、工具调用预算耗尽后硬拦截并引导 `partial`；
-  - 写作用域：同批冲突在派发阶段拒绝；
-  - 受管二级派工：模块负责人成功派出 2 条细节鱼（depth 2、parent 正确、预设白名单与额度生效），自己写 README 并集成，主控收齐任务树；
-  - PTC 执行器：主控与子代理同构运行在 PTC 之上，`run_code` 内的工具调用同样计入预算与台账。
-
-## 安全与限制
-
-- 动态 preset 只能组合**已安装的 DSH 插件包**，与 DSH 既有 preset 机制的安全边界一致：本插件不引入任意代码执行。
-- 子代理继承 DSH 的沙箱与审批策略；主控本身没有执行类工具。
-- 主控创建的子代理默认继承主控的 cwd，因此主控有权用 `session_trace` / `session_event_read` 读取它们的会话轨迹（跨会话访问要求 cwd 精确相等）。
-- 多代理的 token 消耗显著高于单代理（研究经验约 15 倍）；`fish_deploy` 默认限制单批 6 条，并支持精确预算。
-- 执行类工具（bash）的写入无法被路径级约束；只读角色不给执行工具，验证角色靠纪律与审查兜底。
-- 动态创建的鱼会出现在 GUI 的 preset 选择器里（可用 `fish_preset_delete` 清理）。
-- 修改插件代码后需要重启 DSH 进程才能加载新的 JS 模块世代。
-
-详细设计见 `docs/DESIGN.md`。
+主控系统提示词位于 [prompts/commander.md](prompts/commander.md)。任务书示例及工人工作方法分别见 [主控手册](skills/fish-school/SKILL.md) 和 [工人手册](skills/fish-worker/SKILL.md)。

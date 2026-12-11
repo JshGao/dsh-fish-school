@@ -2,3 +2,9 @@ node_modules/
 .e2e/
 .backup/
 *.log
+.DS_Store
+/.fish/
+/.mnemon/
+/_analysis/
+/test/rainy-corner*/
+/rainy-corner*/
