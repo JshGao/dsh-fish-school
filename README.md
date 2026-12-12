@@ -2,9 +2,74 @@
 
 DeepSeek Harness 的多代理预设。主控把用户目标拆成可验收的任务，工人负责调查、制作和验证，模块负责人可以在授权内继续拆分。内置角色和自建角色共用任务台账。当前版本为 0.5.0。
 
-## 在 DSH 中使用
+## 安装
 
-把 `@local/dsh-fish-school` 加入 profile 的 `dsh.profile.bundles`，重启 DSH 并选择 `fish-commander` 开始会话。已链接本仓库的 profile 在重启时会读取更新的插件与 bundle 配置。需要模块负责人再派一级时，宿主的 `subagent.maxDepth` 至少为 2。Native 与 PTC 共用同一套派工和权限检查。
+鱼群战术以 DSH bundle 形式发布，包名 `@local/dsh-fish-school`。它没有发布到 npm，安装时指向克隆下来的仓库目录。
+
+### 前置条件
+
+- DeepSeek Harness `0.2.2` 或更新（开发与验证使用 `0.2.2-rc.5`），Node.js `24.9` 或更新（DSH 自身的要求）。
+- 标准 `web` profile 已包含浏览器半侧所需的 remotes、设置页与插件管理客户端包，无需额外依赖。
+
+### 方式一：从插件页安装（推荐）
+
+1. 克隆仓库：
+
+   ```bash
+   git clone https://github.com/JshGao/dsh-fish-school.git
+   ```
+
+2. 启动 DSH Web，打开 **插件** 页面，点击 **添加插件**，选择克隆下来的 `dsh-fish-school` 目录。DSH 会把该目录以 `link:` 方式装入当前 profile，并把 bundle 加入 `dsh.profile.bundles`。
+
+3. 按提示重启 DSH（通常是 `dsh web`）。插件行应显示 **鱼群战术**。
+
+以 `link:` 安装的目录会被就地读取：之后在仓库里 `git pull` 更新代码，重启 DSH 即可生效，无需重新安装。
+
+### 方式二：命令行安装
+
+```bash
+git clone https://github.com/JshGao/dsh-fish-school.git
+dsh plugin --profile web add /绝对路径/dsh-fish-school
+```
+
+`dsh plugin add` 只负责把包装进 profile，还需要把 bundle 追加到 profile 的 `dsh.profile.bundles`。编辑 `$DSH_HOME/profiles/web/package.json`（`web` 换成实际使用的 profile 名）：
+
+```json
+{
+  "dependencies": {
+    "@local/dsh-fish-school": "link:/绝对路径/dsh-fish-school"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@local/dsh-fish-school"
+      ]
+    }
+  }
+}
+```
+
+`dependencies` 中这一行由 `dsh plugin add` 写入，示例为本地 `link:` 形态；`bundles` 是按顺序叠加的 patch 层，把鱼群追加到末尾即可。改完可用 `dsh --profile web --dump-config` 确认组合结果。
+
+### 验证与卸载
+
+新开一个会话，在 preset 选择器里能看到并选择 `fish-commander`，说明安装成功。子代理 preset（`fish-scout`、`fish-builder` 等）不会出现在选择器里，由主控按需创建和派发，这是预期行为。
+
+卸载：在插件页停用或移除「鱼群战术」，或从 `dsh.profile.bundles` 删掉 `@local/dsh-fish-school`，再执行
+
+```bash
+dsh plugin --profile web remove @local/dsh-fish-school
+```
+
+### 常用配置
+
+安装后可在插件页的鱼群 bundle 配置里调整 `stateDir`、`maxFishPerDeploy`、`waitTimeoutMs` 等字段，完整清单见下文「配置与持久化」。需要模块负责人再派一级时，宿主的 `subagent.maxDepth` 至少为 2。
+
+## 快速开始
+
+选择 `fish-commander` 后，把目标直接告诉主控：它会用 `fish_catalog` 选角、用 `fish_plan` 记录需求、再用 `fish_deploy` 派工，并等待、审查和验收。Native 与 PTC 共用同一套派工和权限检查。任务书结构见下节。
 
 ## 工具与角色
 
@@ -127,7 +192,7 @@ PTC 变体仍使用 `complete` persona，所以 PTC 自带的英文 SDK 系统�
 | `watchdogIntervalMs` / `stallTimeoutMs` | `30000` / `720000` | 看门狗巡检间隔与无活动多久后唤醒主控（默认 12 分钟） |
 | `managed` / `delivery` / `reportContract` | `true` / `caller` / `true` | 受管派工、结果投递方式、任务书回报约定 |
 
-## 验证
+## 运行测试
 
 `node --test test/unit.test.mjs test/client.test.mjs` 运行离线流程回归（服务、等待、验收、作用域与浏览器半侧过滤）。`DSH_TEST_INSTALL` 设为已安装的 `@deepseek-ai/dsh/package.json` 绝对路径后，运行 `node --test test/dsh-runtime.test.mjs`。集成测试在临时 profile 中分别启动 Native 和 PTC，检查真实会话的权限、中文工具契约和工具调用，无需模型账户；PTC 需要当前环境允许 `sandbox-exec`。
 
