@@ -7,6 +7,7 @@
  */
 
 import { installToolIsolation } from './lib/tool-scope.js'
+import { installPresetIsolation } from './lib/preset-scope.js'
 import { FishSchoolService, validateConfig } from './lib/service.js'
 
 export const name = 'fish-school'
@@ -21,6 +22,11 @@ export function apply(ctx, config = {}) {
   const service = new FishSchoolService(ctx, settings)
   ctx.provide('fishSchool', service)
   ctx.inject(['agents', 'agentPresets', 'tools'], installToolIsolation)
+  // Host 侧兜底：鱼群子代理 preset 不能被会话直接选择；客户端列表另行过滤。
+  ctx.inject(['agentPresets'], (scope) => {
+    const restore = installPresetIsolation(scope, service, settings.presetPrefix)
+    scope.effect(() => restore, 'fish-school.preset-isolation')
+  })
   // 插件卸载时注销本服务注册的全部子代理 preset，避免 HMR 后重复 id。
   ctx.effect(() => () => service.stop(), 'fish-school.stop')
   // 持久化预设的加载失败不应阻断插件挂载：问题会进入 fish_catalog 的 problems。

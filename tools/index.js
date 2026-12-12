@@ -149,12 +149,14 @@ export async function apply(ctx, config = {}) {
   void config
   const service = ctx.fishSchool
 
-  // 主控 persona：在 preset scope 内注册，遮蔽部署级 persona。
+  // 主控 persona：在 preset scope 内注册，遮蔽部署级 persona；complete 拒绝其他系统提示词注入。
   const personaText = readFileSync(COMMANDER_PROMPT_URL, 'utf8')
+  ctx.systemPrompt.suppressRuntimeContext?.()
   ctx.effect(() => ctx.systemPrompt.section({
     name: PERSONA_PREFIX_SECTION,
     order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
     text: personaText,
+    complete: true,
   }), 'fish-tools.commander-persona')
 
   const scopedRegister = await fishToolRegistrar(ctx)
@@ -167,11 +169,11 @@ export async function apply(ctx, config = {}) {
     name: 'fish_catalog',
     description: '选角前查看可派角色及其实际操作。定制预设时可另查能力、技能和不可用原因。',
     parameters: {
-      include_external: { type: 'boolean', description: '列出可供派生能力的其他系统预设，默认仅列受管鱼。' },
+      include_external: { type: 'boolean', description: '是否同时列出可派生能力的原生预设，默认只列受管鱼。' },
       focus: {
         type: 'string',
         enum: ['all', 'presets', 'capabilities', 'skills'],
-        description: '默认 presets 只看可派角色。all 为全目录，capabilities 为能力，skills 为技能。',
+        description: '查询范围：默认只看可派预设；全部（all）看全目录，能力（capabilities）看能力，技能（skills）看技能。',
       },
     },
     output: { schema: fishOutputs.fish_catalog, render: (_args, value) => renderCatalog(value) },
@@ -193,7 +195,7 @@ export async function apply(ctx, config = {}) {
       '读取一个 agent preset 的详细定义，包含角色提示、实际操作、编译后的插件和激活状态。'
       + ' DSH 原生 preset 会返回其原始声明（YAML），可作为新建鱼群 preset 的参考。',
     parameters: {
-      preset: { type: 'string', required: true, description: '预设标识，例如 fish-scout。' },
+      preset: { type: 'string', required: true, description: '预设标识，例如 fish-scout；这是稳定的机器标识。' },
     },
     output: { schema: fishOutputs.fish_preset_get, render: (_args, value) => renderPresetDetail(value) },
     isConcurrencySafe: () => true,
@@ -212,27 +214,27 @@ export async function apply(ctx, config = {}) {
       + ' 创建后立刻可以用 fish_deploy 派发；定义会持久化，重启后依然存在。'
       + ' 只能用这个工具修改鱼群自建的 preset；DSH 原生 preset 只读（可用 base 参数继承其能力集）。',
     parameters: {
-      preset: { type: 'string', description: '要更新的已有鱼群 preset id；省略则创建新 preset。' },
-      id: { type: 'string', description: '新 preset 的 id（可选，自动加 fish- 前缀并去重）。' },
-      name: { type: 'string', description: '展示名，会出现在 preset 选择器中。' },
-      summary: { type: 'string', description: '一句话用途描述（会显示在 preset 选择器与 fish_catalog 中）。' },
+      preset: { type: 'string', description: '要更新的已有鱼群预设标识；省略则创建新预设。' },
+      id: { type: 'string', description: '新预设的标识（可选，自动加 fish- 前缀并去重）。' },
+      name: { type: 'string', description: '展示名；鱼群子代理不会出现在 DSH 预设选择器中，只用于预览与日志。' },
+      summary: { type: 'string', description: '一句话用途描述（会显示在鱼群预览与 fish_catalog 中）。' },
       persona: {
         type: 'string',
         description: '新建时必填。用简短中文说明职责、产物、验收方法和权限边界。'
-          + ' 子代理看不到主控与用户的对话，因此要自包含。',
+          + ' 子代理看不到主控与用户的对话，因此角色提示词要自包含。',
       },
       capabilities: {
         type: 'array',
         items: { type: 'string', enum: SELECTABLE_CAPABILITIES },
-        description: '能力 id 列表（见 fish_catalog）。审查可按需授予执行验证命令的能力。',
+        description: '能力标识列表（见 fish_catalog）。审查角色可按需授予执行验证命令的能力。',
       },
       skills: {
         type: 'array',
         items: { type: 'string' },
-        description: '技能名列表。会在 persona 中提示该鱼先加载这些技能；技能名需 kebab-case。',
+        description: '技能名列表。会在角色提示词中提示该鱼先加载这些技能；技能名使用小写字母、数字与连字符。',
       },
-      base: { type: 'string', description: '可选：从某个已有 preset 继承能力集，再用 capabilities 覆盖。' },
-      model: { type: 'string', description: '可选：默认模型路由，格式 "provider/model"。' },
+      base: { type: 'string', description: '可选：从某个已有预设继承能力集，再用能力列表覆盖。' },
+      model: { type: 'string', description: '可选：默认模型路由，格式为“提供方/模型”。' },
     },
     output: { schema: fishOutputs.fish_preset_save, render: (_args, value) => renderSave(value) },
     async execute(args, exec) {
@@ -249,9 +251,9 @@ export async function apply(ctx, config = {}) {
   // ────────────────────── fish_preset_delete ──────────────────────
   register({
     name: 'fish_preset_delete',
-    description: '删除一个鱼群自建的子代理 preset 及其持久化定义。原生 preset 不能删除。',
+    description: '删除一个鱼群自建的子代理预设及其持久化定义。DSH 原生预设不能删除。',
     parameters: {
-      preset: { type: 'string', required: true, description: '要删除的鱼群自建 preset id。' },
+      preset: { type: 'string', required: true, description: '要删除的鱼群自建预设标识。' },
     },
     output: { schema: fishOutputs.fish_preset_delete, render: (_args, value) => [{ type: 'text', text: `已删除 preset \`${value.deleted}\`。` }] },
     async execute(args) {
@@ -274,15 +276,15 @@ export async function apply(ctx, config = {}) {
           type: 'object',
           additionalProperties: false,
           properties: {
-            id: { type: 'string', required: true, description: '稳定 ID，如 INT-VIEW；只用字母、数字、点、下划线、连字符。' },
+            id: { type: 'string', required: true, description: '稳定编号，如 INT-VIEW；只用字母、数字、点、下划线、连字符。' },
             text: { type: 'string', required: true, description: '用户原话或准确摘录。' },
             kind: {
               type: 'string',
               enum: ['explicit', 'example', 'internal'],
-              description: 'explicit=用户明确要求；example=用户举例；internal=内部质量目标。默认 explicit。',
+              description: '性质：用户明确要求（explicit）、用户举例（example）、内部质量目标（internal）。默认用户明确要求。',
             },
             user_action: { type: 'string', description: '用户能看到该需求的操作入口（如「从默认入口打开导出文件」）。' },
-            criterion: { type: 'string', description: '判定口径（分级、计数、通过条件）。' },
+            criterion: { type: 'string', description: '判定口径：分级、计数、通过条件。' },
             evidence: { type: 'string', description: '证据类型（截图、命令输出、文件:行号）。' },
           },
         },

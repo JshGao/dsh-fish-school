@@ -1,6 +1,6 @@
-# 鱼群战术 · 设计说明（v0.2 受管编排）
+# 鱼群战术 · 设计说明（v0.2 → v0.5）
 
-本文记录 v0.2 的设计背景。当前 v0.3 的工具作用域、任务书和运行规则见 [项目说明](../README.md)。
+本文记录 v0.2 的受管编排设计。v0.4 在其上补齐：语义事件等待（until/wake_on/coalesce_ms）、验收状态机（fish_accept/fish_findings/verdict）、任务续跑与补墙钟（fish_guide/fish_amend/fish_close）、候选哈希与交付门禁、快照读/追加写作用域、dry_run 预检、鱼群 preset 隔离与插件页只读预览。v0.5 增加：agent 作用域的同名中文工具克隆（实现复用官方工具）、persona `complete`/`includeRuntimeContext:false` 的系统提示词隔离、技能按需加载，以及按任务复杂度自动派生 PTC 变体（中文 `run_code` schema 与程序说明）。当前工具与任务书规则见 [项目说明](../README.md) 和 [工具目录](TOOL-CATALOG.zh.md)。
 
 ## 1. 问题
 
@@ -26,7 +26,7 @@ v0.1 已经能动态建鱼并派发，但一次真实运行（16 条鱼、935 �
   │     ├─ 规格存储      $DSH_HOME/fish-school/presets/*.json
   │     ├─ 任务台账      $DSH_HOME/fish-school/roots/<root>/ledger.json
   │     ├─ 完整回执      $DSH_HOME/fish-school/roots/<root>/receipts/*.json
-  │     ├─ 工具守卫      tools/pre-execute（只读拦截、预算扣减、写权转交）
+  │     ├─ 工具守卫      tools/pre-execute（只读拦截、墙钟检查、写权转交）
   │     └─ 生命周期       subagent/start|end、session/event(usage)
   │
   └── 子代理（每个子任务一个 preset）
@@ -56,12 +56,13 @@ fish_deploy(fish[])
      否则记 unreported 并附短诊断（绝不把"没有回执"当成完成）
 ```
 
-主控通过 `fish_crew({ wait: true, since_revision })` 等台账修订号变化。**回执是短摘要**（≤200 字 + ≤3 引用），完整回执落盘，主控按需 `read`。这替代了 v0.1 的 `delivery: 'parent'` 长文本投递。
+主控通过 `fish_crew({ wait: true, until, wake_on, coalesce_ms, focus, since_revision })` 等语义事件，不再等任意修订号变化。**回执是短摘要**（≤200 字 + ≤3 引用），完整回执落盘，主控按需 `read`。这替代了 v0.1 的 `delivery: 'parent'` 长文本投递。
 
-### 2.3 权限、预算与深度是运行时强制
+### 2.3 权限、墙钟、深度与看门狗是运行时强制
 
 - **只读任务**：`write_scope` 为空时，`tools/pre-execute` 守卫拒绝 `write`/`edit`/`apply_patch`/`str_replace_editor`。
-- **预算**：`limits.tool_calls` / `images` / `wall_minutes` 由守卫在 dispatch 前扣减；超限拒绝并提示提交 `partial`。协调工具（`fish_report`、`fish_crew`、`todo_write`、`skill`、`present` 等）不计入预算。
+- **墙钟**：`limits.wall_minutes` 是唯一的任务运行时限；到期后拒绝新的工作调用并提示提交 `partial`。工具调用与读图只计数展示，不设任务额度。
+- **看门狗**：后台定时扫描 running 任务；超过 `stallTimeoutMs`（默认 12 分钟）没有活动时写 `needs`/`stalled` 并唤醒 `fish_crew` 等待者，不自动杀任务。
 - **写作用域**：派发前拒绝与活动任务重叠的范围；子范围必须落在父范围内。
 - **写权转交**：子任务划走范围后，父级对该范围的写调用被拒绝，直到细节鱼结束。
 - **深度**：`startActivation` 的 maxDepth 取「宿主配置」「插件配置」的最小值；受管二级派工还校验 `max_children`、`allowed_presets`。
@@ -118,16 +119,17 @@ derived receipt:  { outcome(由 stopReason/文本推断), summary, source: 'deri
 | `subagent/start` | 记录 runId（区分同一子会话的不同执行） |
 | `subagent/end` | 记录 stopReason/endedAt；不直接改工作状态 |
 | `session/event`（`assistant/message`） | 记录单步输入峰值（`event.data.usage`） |
-| `tools/pre-execute` | 只读拦截、预算扣减、父级写权转交检查；按 `callId` 去重（多个 preset 监听器共享一次结论） |
+| `tools/pre-execute` | 只读拦截、墙钟检查、父级写权转交检查；按 `callId` 去重（多个 preset 监听器共享一次结论） |
 | `activation.result` | 结果结算：回执状态或 unreported |
 | 台账 `onRevision` | 唤醒 `fish_crew` 等待者 |
 
 ### 4.2 等待模型
 
-- `fish_crew({ wait: true, since_revision, timeout_ms })` 阻塞到台账修订号变化或超时；
-- 超时返回 `timed_out: true` 与当前修订号，可用同一 `since_revision` 续读；
-- 等待不消费对话输入、不启动 agent；台账变更事件驱动唤醒；
-- 主控的技能手册内置「等待纪律」清单，要求等待前先做能并行推进的事。
+- `fish_crew({ wait: true, until, wake_on, coalesce_ms, focus, since_revision, timeout_ms })` 按**语义事件**等待：默认 milestone 只在终态/needs/findings/verdict/看门狗停滞时唤醒；settled 等全部终态；decision 只等需要主控行动的事件；
+- 同一任务一生会写 6–8 次台账，因此不能把「任何修订号变化」当作唤醒条件；coalesce_ms 把同时完成的任务合并；
+- 首次等待（尚无游标、`since_revision` 为 0）先返回当前状态，`wake_reason` 标为 `initial`（首次快照）；它不是里程碑事件，主控应据此续读而不是当作任务进展；
+- 超时返回 `timed_out: true`、`wake_reason`、`next_since_revision` 与当前任务，可用同一游标续读；
+- 等待不消费对话输入、不启动 agent；主控技能手册要求等待前先做能并行推进的事，优先用 `until:"settled"` 或 `until:"milestone"`。
 
 ### 4.3 重启恢复
 
@@ -149,13 +151,13 @@ derived receipt:  { outcome(由 stopReason/文本推断), summary, source: 'deri
 
 旧能力 id `bash-readonly` 保留为兼容别名（现在等价于只读文件工具），旧自建 preset 仍可加载。
 
-## 6. 预算模型
+## 6. 墙钟与资源观测
 
-- 预算属于任务，子任务从父任务额度划出（`limits.tool_calls` 校验剩余额度）；
-- 计数点：`tools/pre-execute`（PTC 的 `run_code` 内层调用同样经过这里）；
-- 超限：拒绝该次调用、在台账 `needs` 写一次说明、提示提交 `partial`；
-- 计数在内存累加，每 10 次落盘一次，任务结束时随台账刷盘；
-- 墙钟预算由任务书提示 + 主控监督，未做硬计时（已知限制）。
+- 任务书只保留 `limits.wall_minutes`；工具调用与读图仍计数，用于展示、排障与看门狗判断，但不作为额度拦截。
+- 计数点：`tools/pre-execute`（PTC 的 `run_code` 内层调用同样经过这里）；每 10 次落盘一次。
+- 墙钟到期：拒绝该次调用、在台账 `needs` 写一次说明、提示提交 `partial`。
+- 子任务写范围、读锁定、最大子代理数与深度继续强制；子任务不再从父任务划拨工具/读图额度。
+- 看门狗：每 `watchdogIntervalMs` 扫描 running 任务，超过 `stallTimeoutMs` 无 `lastActivityAt` 更新则写 `needs`/`stalled`，唤醒等待者；活动恢复后清除停滞提示。
 
 ## 7. 失败处理
 
@@ -164,7 +166,8 @@ derived receipt:  { outcome(由 stopReason/文本推断), summary, source: 'deri
 | preset 注册失败 | 回滚旧 revision 并报错 |
 | 派发时 preset broken / 需求引用未知 / 写作用域冲突 / 委派越权 | 启动前拒绝该条，其余照常 |
 | 子代理正常结束但没交回执 | status=`unreported` + 诊断，不当作完成 |
-| 预算耗尽 | 拒绝后续工作调用，引导 `partial` |
+| 墙钟到期 | 拒绝后续工作调用，引导 `partial` |
+| 子代理卡死/长时间无活动 | 看门狗写 `needs`/`stalled` 并唤醒主控；不自动杀任务 |
 | 父任务结束/取消时仍有子任务 | 目前不自动中断子任务（已知限制）；台账保留关系 |
 | 台账写盘失败 | 问题记入 `problems`，不阻断工具 |
 | 重启时任务失联 | status=`interrupted` |
@@ -183,20 +186,30 @@ derived receipt:  { outcome(由 stopReason/文本推断), summary, source: 'deri
 |---|---|---|
 | 主控等待 | 25 次 `wait_agent`，累计 72 分钟，等待期间几乎不准备下一步 | 台账修订号等待 + 技能内置等待纪律清单；派工立即返回 |
 | 回执 | 26 条自动结算通知，73.6k 字符，最长 7.7k | 结构化短回执（≤200 字 + ≤3 引用），完整回执落盘按需读 |
-| 预算 | 任务书写「≤45 次」，实际 196 次 | `limits` 宿主硬拦截；子任务从父额度划出 |
+| 资源 | 任务书写「≤45 次」，实际 196 次 | 只保留 `wall_minutes` 硬限制；工具调用/读图只观测，靠看门狗发现卡死 |
 | 写作用域 | 靠提示词，同批并发有覆盖风险 | 派发前冲突拒绝 + 父子范围包含 + 父级写权转交 |
 | 只读角色 | 侦察鱼安装依赖、写过文件 | 侦察鱼无执行工具；只读任务写文件被守卫拒绝 |
 | 验收 | 审查结论与主控口径不一致 | 需求表版本化；审查按需求 ID 逐项 `通过/不通过/未验证` |
-| 二级派工 | 全部单层 | 受管模块负责人可派细节鱼（深度/额度/白名单/范围校验） |
+| 二级派工 | 全部单层 | 受管模块负责人可派细节鱼（深度/数量/白名单/范围校验） |
 | 重启恢复 | 内存记录丢失 | 台账落盘 + interrupted 对账 |
 | 输入观测 | 事后从日志统计 | 运行时记录单步输入峰值，超阈值标记交接建议 |
 
-## 10. 已知限制
+## 10. 为什么取消每任务额度
+
+实测 28 条任务共 3,377 次工作调用、479 张读图、约 3.28M 输出 token；只有 2 条任务真正打满调用额度、2 条打满读图额度，却发生了 13 次 `fish_amend`。工具调用数既不是 PTC 的主要成本单位，也不能阻止 191 次调用产生 214k 输出 token；反而增加了主控的额度谈判。
+
+因此本版取消每任务 `tool_calls` / `images` 额度，只保留：墙钟、写作用域/读锁定、最大子代理数与深度。工具调用与读图继续计量，用于排障和看门狗判断。为防止子代理卡死导致父代理无限等待，新增看门狗：超过 `stallTimeoutMs` 无活动时写 `needs`/`stalled` 并唤醒等待者；它只负责叫醒，不自动杀任务。
+
+## 11. 已知限制
 
 - 执行类工具（`bash`）的写入无法被路径级拦截；只读/验证角色的边界依赖能力配置 + 审查。
-- 墙钟预算没有硬计时，只是提示；输入量只能观测。
+- 看门狗只唤醒主控，不会自动终止卡死任务；墙钟到期后由工具守卫拒绝新的工作调用。
 - 父任务结束时不会自动中断未完成子任务；需要主控显式 `interrupt_agent`。
 - 原生 `delegate` 能力（`@deepseek-ai/dsh-tool-subagent`）绕过台账；受管角色应使用 worker 的 `fish_deploy`，模板中不再挂原生 delegate。
 - `fish_crew` 等待时长受工具/程序超时限制，超时后用同一修订号续读。
-- 动态 preset 会出现在 GUI 的 preset 选择器里。
+- PTC 变体用 `complete` persona，PTC 自带的英文 SDK 系统提示词被抑制；中文程序说明由鱼群追加到 persona，`run_code` schema 由本地化插件改写。PTC 的真实程序执行依赖部署的 `ptc-runtime`；当前本机测试环境受 sandbox-exec 限制，只验证了 schema/提示词/隔离，程序执行需在可用沙箱环境验证。
+- 鱼群子代理 preset 会注册到 AgentPresetRegistry，但客户端列表过滤 + Host `select` 拒绝使它们不出现在 DSH preset 选择器、也不能被会话直接选择；插件页提供只读预览。
+- 每个鱼群 agent 会拿到一套同名、plugin-owned 的中文工具克隆（实现复用官方工具，描述/参数/输出说明中文），在 agent 作用域 shadow 官方定义；标准会话不受影响。
+- 执行器按任务书 `executor` 选择：`native`、`ptc` 或 `auto`。`auto` 对受管工人、带 `exec` 且涉及多作用域/上下文，或带委派授权的任务派生 PTC 变体；变体追加 `tool-executor-ptc`、中文 PTC 说明与中文 `run_code` schema，且对 preset 选择器、catalog、预览隐藏。PTC 的 `run_code` 是保留工具，内部调用仍走鱼群工具克隆、写作用域与墙钟守卫。
+- 鱼群 persona 使用 `complete: true` 与 `includeRuntimeContext: false`，且不挂载 time/instructions，拒绝其他系统提示词区段注入；技能按需通过 `skill` 加载。
 - 修改插件代码需要重启 DSH 进程才能加载新的 JS 模块世代。

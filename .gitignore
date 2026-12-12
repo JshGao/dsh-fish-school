@@ -6,5 +6,15 @@ node_modules/
 /.fish/
 /.mnemon/
 /_analysis/
+/.fish-runs/
+
+# 测试夹具产物：插件运行测试时生成的示例项目，体积可达 GB 级，不纳入版本库
 /test/rainy-corner*/
+/test/海边便利店*/
+/test/红白机*/
 /rainy-corner*/
+/海边便利店*/
+/红白机*/
+
+# 运行实例报告：插件运行时生成的演示产物，不纳入版本库
+/*运行实例报告.html

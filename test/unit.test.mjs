@@ -6,7 +6,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -20,9 +21,13 @@ import {
   summarizeDefinition,
 } from '../lib/presets.js'
 import { renderTaskBook, taskFromInput } from '../lib/taskbook.js'
-import { FishSchoolService, validateConfig } from '../lib/service.js'
-import { registerFishTool } from '../lib/tool-scope.js'
+import { FishSchoolService, chooseExecutor, validateConfig } from '../lib/service.js'
+import { installToolIsolation, registerFishTool } from '../lib/tool-scope.js'
 import { SpecStore } from '../lib/store.js'
+import { installPresetIsolation, isFishSubagentPreset } from '../lib/preset-scope.js'
+import { cloneToolDefinition, isCloneableTool } from '../lib/tool-clone.js'
+import { buildPtcGuide } from '../lib/ptc-guide.js'
+import { apply as applyPtcLocalizer } from '../ptc/index.js'
 
 /** 模拟 AgentPresetRegistry。 */
 class FakePresets {
@@ -54,6 +59,11 @@ class FakePresets {
     const definition = this.definitions.get(id)
     if (definition === undefined) throw new Error(`Unknown agent preset: ${id}`)
     return { id: definition.id }
+  }
+
+  async select(_agent, id) {
+    if (!this.definitions.has(id)) throw new Error(`Unknown agent preset: ${id}`)
+    return id
   }
 
   async acquireScope(id) {
@@ -225,10 +235,10 @@ test('task book renders the full contract', () => {
     boundaries: ['不要修改任何文件'],
     acceptance: ['列出 3 个文件:行号'],
     deliverable: '.fish/recon.md',
-    budget: '≤15 次工具调用',
+    budget: '≤15 分钟内完成',
   })
   const text = renderTaskBook(task, { preset: 'fish-scout', structuredReport: false })
-  for (const expected of ['# 任务书', '## 1. 目标', '## 4. 输入', '## 5. 范围边界', '## 6. 验收标准', '## 7. 交付物', '## 8. 预算', '回报格式', 'fish-scout']) {
+  for (const expected of ['# 任务书', '## 1. 目标', '## 4. 输入', '## 5. 范围边界', '## 6. 验收标准', '## 7. 交付物', '## 8. 墙钟与停止条件', '回报格式', 'fish-scout']) {
     assert.ok(text.includes(expected), `missing ${expected}`)
   }
   assert.match(text, /只读任务：不得创建、修改或删除任何文件/)
@@ -349,13 +359,13 @@ test('service renders v1 task books with text contract and v2 with structured re
     const parent = { id: 'root-v2', session: { header: { cwd: '/tmp' } }, options: {} }
     await service.deploy(parent, [
       { preset, objective: 'v1 任务', boundaries: ['只改 docs/'] },
-      { preset, objective: 'v2 任务', contract_version: 2, request_key: 'r1', limits: { tool_calls: 10 } },
+      { preset, objective: 'v2 任务', contract_version: 2, request_key: 'r1', limits: { wall_minutes: 10 } },
     ], undefined)
     const promptOf = index => ctx.subagents.calls[index].prompt[0].text
     assert.match(promptOf(0), /范围边界（原文照录，逐条遵守）/)
     assert.match(promptOf(0), /- 只改 docs\//)
     assert.match(promptOf(0), /回报格式（必须严格遵守）/)
-    assert.match(promptOf(1), /工具调用上限：10 次/)
+    assert.match(promptOf(1), /墙钟上限：10 分钟/)
     assert.match(promptOf(1), /fish_report/)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -432,14 +442,14 @@ test('service registers requirement versions and rejects unknown refs', async ()
   }
 })
 
-test('guard blocks writes for read-only tasks and enforces tool budget', async () => {
+test('guard blocks writes for read-only tasks and no longer enforces call budgets', async () => {
   const { service, ctx, dir } = await makeService()
   try {
     const { preset } = await service.savePreset({ name: '侦察', persona: '你是侦察鱼。', capabilities: ['files-read'] })
     const parent = { id: 'root-guard', session: { header: { cwd: '/tmp' } }, options: {} }
     const deployed = await service.deploy(parent, [
       { preset, objective: '只读侦察', name: 'scout-a' },
-      { preset, objective: '带预算的侦察', name: 'scout-b', contract_version: 2, limits: { tool_calls: 2 } },
+      { preset, objective: '旧额度字段应被忽略', name: 'scout-b', contract_version: 2, limits: { tool_calls: 2, images: 1, wall_minutes: 10 } },
     ])
     assert.equal(deployed.deployed.length, 2)
     const childA = { id: ctx.subagents.calls[0].childId ?? 'child-1', root: parent }
@@ -451,19 +461,72 @@ test('guard blocks writes for read-only tasks and enforces tool budget', async (
     // 读工具放行，且同一 callId 重复判定用缓存
     assert.equal(await service.guardToolCall(childA, 'read', {}, 'call-r1'), undefined)
     assert.equal(await service.guardToolCall(childA, 'read', {}, 'call-r1'), undefined)
-    // 预算：两次工作调用后第三次被拒绝（协调工具不计）
-    assert.equal(await service.guardToolCall(childB, 'read', {}, 'b1'), undefined)
-    assert.equal(await service.guardToolCall(childB, 'read', {}, 'b2'), undefined)
-    const deniedBudget = await service.guardToolCall(childB, 'glob', {}, 'b3')
-    assert.equal(deniedBudget?.kind, 'deny')
-    assert.match(deniedBudget.reason, /预算已用完/)
-    assert.equal(await service.guardToolCall(childB, 'fish_report', {}, 'b4'), undefined)
+    // 旧 tool_calls/images 字段被忽略：连续调用不再被额度拦截，只做计量。
+    for (let i = 0; i < 5; i++) assert.equal(await service.guardToolCall(childB, 'read', {}, `b${i}`), undefined)
+    const ledger = await service.ledgerForRootId(parent.id)
+    assert.equal(ledger.task('task-2').usage.toolCalls, 5)
+    assert.equal(await service.guardToolCall(childB, 'fish_report', {}, 'report-after'), undefined)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('managed delegation enforces authorization, presets, scope, budget and depth', async () => {
+test('最终回执后的锁定在任务重新打开后解除', async () => {
+  const { service, ctx, dir } = await makeService()
+  try {
+    const { preset } = await service.savePreset({ name: '侦察', persona: '你是侦察鱼。', capabilities: ['files-read'] })
+    const parent = { id: 'root-reopen', session: { header: { cwd: '/tmp' } }, options: {} }
+    const deployed = await service.deploy(parent, [{ preset, objective: '只读侦察', name: 'scout-reopen' }])
+    const taskId = deployed.deployed[0].task_id
+    const child = { id: ctx.subagents.calls[0].childId ?? 'child-1', root: parent }
+    await service.report(child, { outcome: 'done', summary: '完成', evidence_refs: [] })
+    const locked = await service.guardToolCall(child, 'read', {}, 'after-final')
+    assert.equal(locked?.kind, 'deny')
+    assert.match(locked.reason, /最终回执/)
+    const amended = await service.amend(parent, { task_id: taskId, limits: { wall_minutes: 5 } })
+    assert.equal(amended.reopened, true)
+    assert.equal(amended.status, 'running')
+    const sent = []
+    ctx.subagents.sendMessage = async (...args) => { sent.push(args) }
+    const guided = await service.guide(parent, { task_id: taskId, mode: 'guide', message: '继续补充证据' })
+    assert.equal(guided.resumed, false)
+    assert.equal(sent.length, 1)
+    assert.equal(await service.guardToolCall(child, 'read', {}, 'after-reopen'), undefined)
+  } finally {
+    try { await service.stop() } catch {}
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('看门狗在长时间无活动时写入 needs，恢复活动后清除', async () => {
+  const { service, ctx, dir } = await makeService({ config: { watchdogIntervalMs: 1000, stallTimeoutMs: 1000 } })
+  try {
+    const { preset } = await service.savePreset({ name: '侦察', persona: '你是侦察鱼。', capabilities: ['files-read'] })
+    const parent = { id: 'root-watchdog', session: { header: { cwd: '/tmp' } }, options: {} }
+    const deployed = await service.deploy(parent, [{ preset, objective: '长任务' }])
+    const ledger = await service.ledgerForRootId(parent.id)
+    const task = ledger.task(deployed.deployed[0].task_id)
+    task.lastActivityAt = new Date(Date.now() - 5000).toISOString()
+    const before = (await service.crew(parent)).revision
+    const waiting = service.crew(parent, { wait: true, until: 'settled', since_revision: before, focus: [task.taskId], coalesce_ms: 0, timeout_ms: 500 })
+    await service.scanStalled()
+    const woken = await waiting
+    assert.notEqual(woken.timed_out, true)
+    assert.match(JSON.stringify(woken.tasks), /看门狗/)
+    assert.match(task.needs, /看门狗/)
+    assert.equal(task.lastEventKind, 'stalled')
+    assert(task.stallNotifiedAt)
+    const child = { id: ctx.subagents.calls[0].childId ?? 'child-1', root: parent }
+    assert.equal(await service.guardToolCall(child, 'read', {}, 'activity'), undefined)
+    assert.equal(task.needs, undefined)
+    assert.equal(task.stallNotifiedAt, undefined)
+  } finally {
+    await service.stop()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('managed delegation enforces authorization, presets, scope and depth', async () => {
   const { service, ctx, dir } = await makeService()
   try {
     const { preset } = await service.savePreset({ name: '施工', persona: '你是施工鱼。', capabilities: ['files-write', 'bash'] })
@@ -475,7 +538,7 @@ test('managed delegation enforces authorization, presets, scope, budget and dept
       name: 'lead-a',
       contract_version: 2,
       write_scope: ['src/a/**'],
-      limits: { tool_calls: 20 },
+      limits: { wall_minutes: 20 },
       delegation: { max_children: 2, allowed_presets: [preset] },
     }])
     assert.equal(lead.deployed[0].status, 'started')
@@ -489,23 +552,20 @@ test('managed delegation enforces authorization, presets, scope, budget and dept
     const { preset: other } = await service.savePreset({ name: '另一条', persona: '你是另一条鱼。', capabilities: ['files-read'] })
     const badPreset = await service.deploy(leadAgent, [{ preset: other, objective: '细节 x' }])
     assert.match(badPreset.deployed[0].error, /不在授权列表/)
-    // 3) 预算超父剩余 → 拒绝
-    const overBudget = await service.deploy(leadAgent, [{ preset, objective: '细节 2', limits: { tool_calls: 25 } }])
-    assert.match(overBudget.deployed[0].error, /超出父任务剩余额度/)
-    // 4) 正常细节鱼 → 通过，depth=2，parentTaskId 正确
-    const ok = await service.deploy(leadAgent, [{ preset, objective: '细节 3', write_scope: ['src/a/part/**'], limits: { tool_calls: 8 } }])
+    // 3) 正常细节鱼 → 通过，depth=2，parentTaskId 正确
+    const ok = await service.deploy(leadAgent, [{ preset, objective: '细节 3', write_scope: ['src/a/part/**'], limits: { wall_minutes: 10 } }])
     assert.equal(ok.deployed[0].status, 'started')
     const ledger = await service.ledgerForRootId(parent.id)
     const child = ledger.task(ok.deployed[0].task_id)
     assert.equal(child.parentTaskId, leadTaskId)
     assert.equal(child.depth, 2)
-    // 5) 细节鱼没有委派授权 → 再次派发被拒绝（细节鱼会话是本次第 2 个激活）
+    // 4) 细节鱼没有委派授权 → 再次派发被拒绝（细节鱼会话是本次第 2 个激活）
     const detailAgent = { id: `child-${ctx.subagents.calls.length}`, root: parent, options: { subagentDepth: 2 }, session: { header: { cwd: '/tmp' } } }
     const detailRes = await service.deploy(detailAgent, [{ preset, objective: '细节的细节' }])
     assert.match(detailRes.deployed[0].error, /没有二级派工授权|委派额度/)
-    // 6) 模块负责人额度用完 → 拒绝
+    // 5) 模块负责人最多派 2 条 → 第三条拒绝
     // 已派 1 条（ok）；再派 1 条用满 2 条
-    const second = await service.deploy(leadAgent, [{ preset, objective: '细节 4', limits: { tool_calls: 1 } }])
+    const second = await service.deploy(leadAgent, [{ preset, objective: '细节 4' }])
     assert.equal(second.deployed[0].status, 'started')
     const third = await service.deploy(leadAgent, [{ preset, objective: '细节 5' }])
     assert.match(third.deployed[0].error, /委派额度已用完/)
@@ -680,18 +740,20 @@ test('增量只返回变化与关注项，等待超时不复述阻塞，子树�
 
 test('实际经过 17 分 34 秒仍可工作，到期后仍能从 PTC 保存阶段证据和最终回执', async t => {
   const { service, root, reader, ledger, child } = await scenario(t)
-  const [entry] = (await service.deploy(root, [{ preset: reader, objective: '带预算的验证', limits: { wall_minutes: 30, images: 16, tool_calls: 85 } }])).deployed
+  const [entry] = (await service.deploy(root, [{ preset: reader, objective: '带墙钟的验证', limits: { wall_minutes: 30 } }])).deployed
   const task = ledger.task(entry.task_id)
   const started = Date.now() - 1054000
   Object.assign(task, { startedAt: new Date(started).toISOString(), deadlineAt: new Date(started + 1800000).toISOString() })
   Object.assign(task.usage, { toolCalls: 74, images: 10 })
   const usage = (await service.crew(root)).tasks[0].usage
   assert(usage.elapsed_seconds >= 1054 && usage.elapsed_seconds < 1056)
-  assert.deepEqual([usage.tool_calls, usage.tool_calls_limit, usage.images, usage.images_limit, usage.wall_minutes_limit], [74, 85, 10, 16, 30])
+  assert.deepEqual([usage.tool_calls, usage.images, usage.wall_minutes_limit], [74, 10, 30])
+  assert.equal(usage.tool_calls_limit, undefined)
+  assert.equal(usage.images_limit, undefined)
   const agent = child(entry)
   assert.equal(await service.guardToolCall(agent, 'read', {}, 'ok'), undefined)
   task.deadlineAt = new Date(Date.now() - 10).toISOString()
-  assert.match((await service.guardToolCall(agent, 'read', {}, 'late')).reason, /墙钟预算/)
+  assert.match((await service.guardToolCall(agent, 'read', {}, 'late')).reason, /墙钟/)
   assert.equal(await service.guardToolCall(agent, 'run_code', {}, 'transport'), undefined)
   assert.equal(await service.guardToolCall(agent, 'fish_report', {}, 'receipt'), undefined)
   await service.report(agent, { stage: 'checkpoint', outcome: 'partial', summary: '已核对第一项', evidence_refs: ['result.txt'] })
@@ -716,7 +778,7 @@ test('同一实际路径的并发派工只登记一次，稳定输入可共享�
   const active = entries.find(x => x.status === 'started')
   const otherRoot = { ...root, id: 'other' }
   assert.match((await service.deploy(otherRoot, [producer])).deployed[0].error, /其他会话/)
-  const consumer = { preset: reader, objective: '读取稳定接口', depends_on: [active.task_id], read_scope: ['shared'] }
+  const consumer = { preset: reader, objective: '读取稳定接口', depends_on: [active.task_id], read_scope: ['shared'], read_scope_mode: 'lock' }
   await service.report(child(active), { outcome: 'done', summary: '已写好' })
   assert.match((await service.deploy(root, [consumer])).deployed[0].error, /尚未完成/)
   await service.finalizeFromResult(root.id, active.task_id, { stopReason: 'completed' })
@@ -726,31 +788,27 @@ test('同一实际路径的并发派工只登记一次，稳定输入可共享�
   assert.equal(ledger.tasks.size, 3)
 })
 
-test('按实际写入路径检查父子权限，计入已用与子任务预留额度', async t => {
+test('按实际写入路径检查父子权限与子任务租约', async t => {
   const { ctx, service, root, writer, child, ledger, dir } = await scenario(t)
-  const [lead] = (await service.deploy(root, [{ preset: writer, objective: '模块', write_scope: ['src'], limits: { tool_calls: 5, images: 2 },
+  const [lead] = (await service.deploy(root, [{ preset: writer, objective: '模块', write_scope: ['src'],
     delegation: { max_children: 2, allowed_presets: [writer] } }])).deployed
   const parent = child(lead)
   const guard = (toolName, path, callId) => service.guardToolCall(parent, toolName, { file_path: path }, callId)
   assert.match((await guard('write', 'src/../other.js', 'escape')).reason, /超出/)
   await Promise.all([guard('edit', 'src/a', 'once'), guard('edit', 'src/a', 'once')])
   assert.equal(ledger.task(lead.task_id).usage.toolCalls, 1)
-  const detail = { preset: writer, objective: '组件', cwd: 'src', write_scope: ['a'], limits: { tool_calls: 2, images: 1 } }
+  const detail = { preset: writer, objective: '组件', cwd: 'src', write_scope: ['a'] }
   assert.match((await service.deploy(parent, [detail])).deployed[0].error, /进行中的写入/)
   service.finishToolCall(parent, 'once')
-  assert.match((await service.deploy(parent, [{ ...detail, limits: { tool_calls: 5, images: 1 } }])).deployed[0].error, /剩余额度/)
   const [accepted] = (await service.deploy(parent, [detail])).deployed
   assert.equal(accepted.status, 'started')
   assert.match((await guard('write', join(dir, 'src/a'), 'leased')).reason, /已划给细节鱼/)
-  assert.equal(await guard('read_image', 'one.png', 'image'), undefined)
-  assert.match((await guard('read_image', 'two.png', 'image2')).reason, /预算已用完/)
-  assert.equal(await guard('read', 'z', 'two'), undefined)
-  assert.match((await guard('read', 'z', 'three')).reason, /预算已用完/)
+  for (let i = 0; i < 4; i++) assert.equal(await guard('read_image', 'p' + i + '.png', 'image' + i), undefined)
+  for (let i = 0; i < 4; i++) assert.equal(await guard('read', 'z' + i, 'read' + i), undefined)
   const otherRoot = { ...root, id: 'other' }
-  await service.deploy(otherRoot, [{ preset: writer, objective: '其他根任务', limits: { tool_calls: 1 } }])
+  await service.deploy(otherRoot, [{ preset: writer, objective: '其他根任务' }])
   const other = { id: 'child-' + ctx.subagents.calls.length, root: otherRoot }
-  assert.equal(await service.guardToolCall(other, 'read', {}, 'once'), undefined)
-  assert.match((await service.guardToolCall(other, 'read', {}, 'next')).reason, /预算已用完/)
+  for (let i = 0; i < 4; i++) assert.equal(await service.guardToolCall(other, 'read', {}, 'once' + i), undefined)
 })
 
 test('交接只联系直属运行任务，异常结束仍可回收检查点', async t => {
@@ -768,7 +826,9 @@ test('交接只联系直属运行任务，异常结束仍可回收检查点', as
   await service.finalizeFromResult(root.id, task.task_id, { stopReason: 'interrupted' })
   assert.equal(ledger.task(task.task_id).status, 'unreported')
   assert.equal((await service.crew(root)).tasks[0].checkpoint.summary, '两项已确认')
-  await assert.rejects(() => service.guide(root, args), /直属/)
+  await service.guide(root, args)
+  assert.equal(sent.length, 2)
+  assert.equal(ledger.task(task.task_id).status, 'running')
 })
 
 test('显式多层授权逐层收窄，普通授权不能传递，宿主深度优先', async t => {
@@ -794,6 +854,8 @@ test('同一调用者自动续读，允许重取快照，取消等待能释放�
   const firstWait = await service.readCrew({ ...root }, { wait: true, timeout_ms: 10 })
   assert.equal(firstWait.tasks.length, 1)
   assert.equal(firstWait.timed_out, undefined)
+  // 首次等待先返回现状，但它是快照而不是里程碑事件。
+  assert.equal(firstWait.wake_reason, 'initial')
   const first = await service.readCrew(root, {})
   assert.equal(first.mode, 'snapshot')
   assert.deepEqual((await service.readCrew(root, {})).tasks, [])
@@ -804,4 +866,263 @@ test('同一调用者自动续读，允许重取快照，取消等待能释放�
   controller.abort(new Error('测试取消'))
   await assert.rejects(pending, /测试取消/)
   assert.equal(service.waiters.size, 0)
+})
+
+test('等待只在语义事件唤醒，状态更新不会打断主控', async t => {
+  const { service, root, reader, ledger, child } = await scenario(t)
+  const all = (await service.deploy(root, ['a', 'b'].map(name => ({ name, preset: reader, objective: name })))).deployed
+  const snapshot = await service.crew(root)
+  const waiter = service.crew(root, { wait: true, since_revision: snapshot.revision, timeout_ms: 500 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await service.report(child(all[0]), { outcome: 'done', summary: '完成' })
+  const result = await waiter
+  assert.equal(result.tasks.length, 1)
+  assert.equal(result.tasks[0].status, 'done')
+  assert.equal(result.timed_out, undefined)
+  assert.equal(result.wake_reason, 'milestone')
+
+  const quiet = service.crew(root, { wait: true, since_revision: result.revision, timeout_ms: 80 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  ledger.updateTask(all[1].task_id, { diagnostic: '只是更新诊断' })
+  const timed = await quiet
+  assert.equal(timed.timed_out, true)
+  assert.deepEqual(timed.tasks, [])
+})
+
+test('until settled 等全部任务终态，coalesce 合并同时完成', async t => {
+  const { service, root, reader, child } = await scenario(t)
+  const all = (await service.deploy(root, ['a', 'b', 'c'].map(name => ({ name, preset: reader, objective: name })))).deployed
+  const snapshot = await service.crew(root)
+  const settled = service.crew(root, { wait: true, until: 'settled', since_revision: snapshot.revision, timeout_ms: 500 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await service.report(child(all[0]), { outcome: 'done', summary: '完成 a' })
+  await service.report(child(all[1]), { outcome: 'done', summary: '完成 b' })
+  await service.report(child(all[2]), { outcome: 'done', summary: '完成 c' })
+  const result = await settled
+  assert.equal(result.tasks.length, 3)
+  assert.equal(result.wake_reason, 'settled')
+
+  const second = (await service.deploy(root, ['d', 'e'].map(name => ({ name, preset: reader, objective: name })))).deployed
+  const before = (await service.crew(root)).revision
+  const coalesced = service.crew(root, { wait: true, since_revision: before, coalesce_ms: 40, timeout_ms: 500 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await service.report(child(second[0]), { outcome: 'done', summary: '完成 d' })
+  await service.report(child(second[1]), { outcome: 'done', summary: '完成 e' })
+  const quiet = await coalesced
+  assert.equal(quiet.tasks.length, 2)
+  assert.equal(quiet.wake_reason, 'milestone')
+})
+
+test('dry_run 只预检不登记，append_scope 允许并行追加', async t => {
+  const { ctx, service, root, reader, writer, ledger } = await scenario(t)
+  const beforeCalls = ctx.subagents.calls.length
+  const dry = await service.deploy(root, [{
+    preset: reader, objective: '预检', contract_version: 3, request_key: 'dry-1',
+    required_actions: ['read', 'report'], limits: { wall_minutes: 3 },
+  }], undefined, { dryRun: true })
+  assert.equal(dry.deployed[0].status, 'ready')
+  assert.equal(ctx.subagents.calls.length, beforeCalls)
+  assert.equal(ledger.tasks.size, 0)
+
+  const appended = await service.deploy(root, [
+    { preset: writer, objective: '截图 a', append_scope: ['shots/'] },
+    { preset: writer, objective: '截图 b', append_scope: ['shots/'] },
+  ])
+  assert.equal(appended.deployed.filter(item => item.status === 'started').length, 2)
+})
+
+test('验收绑定候选：文件变化后 pass 必须复审，amend 可续跑', async t => {
+  const { ctx, service, root, reader, dir, child, ledger } = await scenario(t)
+  const [task] = (await service.deploy(root, [{ preset: reader, objective: '验收', limits: { wall_minutes: 10 } }])).deployed
+  const findings = { task_id: task.task_id, findings: [{ requirement_id: 'REQ-1', verdict: 'fail', evidence: 'shot.png', fix: '调亮招牌', severity: 'major' }] }
+  const recorded = await service.reportFindings(child(task), findings.findings)
+  assert.equal(recorded.findings[0].requirement_id, 'REQ-1')
+  const file = join(dir, 'candidate.txt')
+  await writeFile(file, 'v1', 'utf8')
+  const sha = createHash('sha256').update('v1').digest('hex')
+  await service.accept(root, { task_id: task.task_id, verdict: 'pass', note: '通过', candidate: { sha256: 'build-1', files: { 'candidate.txt': sha } } })
+  assert.equal(ledger.task(task.task_id).verdict, 'pass')
+  await writeFile(file, 'v2', 'utf8')
+  await assert.rejects(() => service.accept(root, { task_id: task.task_id, verdict: 'pass', note: '再次通过', candidate: { sha256: 'build-1', files: { 'candidate.txt': sha } } }), /候选在审查后已变化/)
+
+  await service.report(child(task), { outcome: 'done', summary: '完成' })
+  const sent = []
+  ctx.subagents.sendMessage = async (...args) => { sent.push(args) }
+  await service.amend(root, { task_id: task.task_id, limits: { wall_minutes: 10 }, reopen: true })
+  assert.equal(ledger.task(task.task_id).status, 'running')
+  const guided = await service.guide(root, { task_id: task.task_id, mode: 'guide', message: '继续补齐' })
+  assert.equal(guided.resumed, false)
+  assert.equal(sent.length, 1)
+})
+
+test('交付门禁检查待验收与未完成', async t => {
+  const { service, root, reader, child } = await scenario(t)
+  const [task] = (await service.deploy(root, [{ preset: reader, objective: '交付' }])).deployed
+  const before = await service.crew(root, { snapshot: true, delivery_check: true })
+  assert.equal(before.delivery.ready, false)
+  assert(before.delivery.blockers.some(item => item.includes('仍在运行')))
+  await service.report(child(task), { outcome: 'done', summary: '完成' })
+  const pending = await service.crew(root, { snapshot: true, delivery_check: true })
+  assert(pending.delivery.blockers.some(item => item.includes('待验收')))
+  await service.accept(root, { task_id: task.task_id, verdict: 'pass', note: '通过' })
+  const ready = await service.crew(root, { snapshot: true, delivery_check: true })
+  assert.equal(ready.delivery.ready, true)
+})
+
+test('自动执行器按任务复杂度选择 PTC', () => {
+  const tools = ['fish_report', 'bash', 'read', 'write']
+  assert.equal(chooseExecutor({ executor: 'native' }, tools), 'native')
+  assert.equal(chooseExecutor({ executor: 'ptc' }, tools), 'ptc')
+  assert.equal(chooseExecutor({ requiredActions: ['exec'] }, tools), 'native')
+  assert.equal(chooseExecutor({ requiredActions: ['read'], inputs: ['a', 'b', 'c'] }, tools), 'native')
+  assert.equal(chooseExecutor({ delegation: { max_children: 2, allowed_presets: ['fish-scout'] } }, tools), 'ptc')
+  assert.equal(chooseExecutor({ requiredActions: ['exec'], writeScope: ['src/'], readScope: ['package.json'] }, tools), 'ptc')
+  assert.equal(chooseExecutor({ requiredActions: ['exec'], inputs: ['a', 'b', 'c'] }, tools), 'ptc')
+})
+
+test('PTC 本地化插件把 run_code schema 改成中文', () => {
+  class PtcExecutor {
+    describe() {
+      return { schemas: [{ name: 'run_code', description: 'English', parameters: { type: 'object', properties: { code: { type: 'string', description: 'code' } } } }] }
+    }
+  }
+  const executor = new PtcExecutor()
+  let handler
+  const ctx = {
+    tools: { selectExecutor: agent => agent === 'fish-agent' ? executor : undefined },
+    on: (event, callback) => { if (event === 'agent/created') handler = callback; return () => {} },
+  }
+  applyPtcLocalizer(ctx)
+  handler({ agent: 'fish-agent' })
+  const out = executor.describe()
+  assert.match(out.schemas[0].description, /PTC 模式/)
+  assert.match(out.schemas[0].parameters.properties.code.description, /TypeScript/)
+})
+
+test('任务书渲染执行器选择', () => {
+  const task = taskFromInput({ preset: 'fish-builder', objective: '实现功能', executor: 'ptc', required_actions: ['write', 'report'] })
+  assert.match(renderTaskBook(task, { preset: 'fish-builder', structuredReport: true }), /执行器.*PTC/)
+})
+
+test('PTC 中文说明包含 run_code 与实际挂载的工具', () => {
+  const guide = buildPtcGuide(['bash', 'read', 'fish_report', 'not-a-tool'])
+  assert.match(guide, /run_code/)
+  assert.match(guide, /tools\.bash/)
+  assert.match(guide, /tools\.fish_report/)
+  assert.doesNotMatch(guide, /not-a-tool/)
+})
+
+test('生成的鱼群 preset 使用 complete persona 且不挂载提示词注入插件', () => {
+  const spec = normalizeSpec({ id: 'fish-probe-test', persona: '你是测试鱼。', capabilities: ['files-read'] }, { prefix: 'fish-', orderBase: 100 })
+  assert.match(composePersona(spec), /只用中文思考/)
+  const definition = buildPresetDefinition(spec)
+  const persona = definition.plugins.find(row => row.name === '@deepseek-ai/dsh-persona')
+  assert.equal(persona.config.complete, true)
+  assert.equal(persona.config.includeRuntimeContext, false)
+  assert(!definition.plugins.some(row => row.name === '@deepseek-ai/dsh-time-context' || row.name === '@deepseek-ai/dsh-agent-instructions'))
+})
+
+test('工具克隆保留同名执行并中文化说明', async () => {
+  let called
+  const original = {
+    name: 'read',
+    description: 'Read a UTF-8 text file and return line-numbered content.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: { file_path: { type: 'string', description: 'Path to read.' }, offset: { type: 'number', description: 'First line.' } },
+      required: ['file_path'],
+    },
+    output: { schema: { type: 'string' }, render: () => [] },
+    async execute(args) { called = args; return 'ok' },
+  }
+  const clone = cloneToolDefinition(original)
+  assert.equal(clone.name, 'read')
+  assert.match(clone.description, /读取/)
+  assert.match(clone.parameters.properties.file_path.description, /文件/)
+  assert.match(clone.parameters.properties.offset.description, /第几行/)
+  assert.equal(await clone.execute({ file_path: 'a.txt' }, {}), 'ok')
+  assert.deepEqual(called, { file_path: 'a.txt' })
+  assert.match(original.description, /Read a UTF-8/)
+  assert.equal(isCloneableTool(original), true)
+  assert.equal(isCloneableTool({ name: 'fish_report' }), false)
+  assert.equal(isCloneableTool({ name: 'run_code' }), false)
+})
+
+test('插件重载时 fish 工具重新就绪会补建工具隔离', async () => {
+  const presetScope = { key: 'fish-preset' }
+  const fishDef = {
+    name: 'fish_catalog',
+    description: '查询鱼群目录',
+    parameters: {},
+    output: { schema: { type: 'object' }, render: () => [] },
+    async execute() { return {} },
+  }
+  let fishReady = true
+  const restrictions = []
+  const guards = []
+  const tools = {
+    // 只有 preset 作用域贡献 fish 工具；agent 视图是从该作用域继承出来的。
+    definitions(scope) {
+      if (scope !== presetScope && scope !== agent) return []
+      return fishReady ? [fishDef] : []
+    },
+    get() { return undefined },
+    register() { return () => {} },
+    restrict(filter) {
+      restrictions.push(filter)
+      return () => {}
+    },
+    guard(fn) {
+      guards.push(fn)
+      return () => {}
+    },
+  }
+  const agent = { id: 'root', ctx: { tools } }
+  const handlers = new Map()
+  const ctx = {
+    tools,
+    agents: { list: () => [agent], get: id => (id === 'root' ? agent : undefined) },
+    on(event, callback) {
+      handlers.set(event, [...(handlers.get(event) ?? []), callback])
+      return () => {}
+    },
+    effect() { return () => {} },
+  }
+  registerFishTool(ctx, fishDef, {}, presetScope)
+  installToolIsolation(ctx)
+  assert.equal(restrictions.length, 1)
+  assert.deepEqual(restrictions[0].allow, ['fish_catalog'])
+
+  // 模拟插件重载：旧 mask 随旧实例释放，新实例启动时 fish 工具暂时不可见。
+  fishReady = false
+  installToolIsolation(ctx)
+  assert.equal(restrictions.length, 1)
+
+  // fish 工具重新注册后，tools/change 必须补建隔离，而不是让主控永久看到全局工具。
+  fishReady = true
+  for (const handler of handlers.get('tools/change') ?? []) handler()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(restrictions.length, 2)
+  assert.deepEqual(restrictions[1].allow, ['fish_catalog'])
+  assert.equal(guards.length, 2)
+})
+
+test('鱼群子代理 preset 识别与主控入口保留', async () => {
+  assert.equal(isFishSubagentPreset('fish-scene-builder'), true)
+  assert.equal(isFishSubagentPreset('fish-commander'), false)
+  assert.equal(isFishSubagentPreset('standard'), false)
+
+  const { ctx, service, dir } = await makeService()
+  try {
+    ctx.agentPresets.definitions.set('fish-commander', { id: 'fish-commander', plugins: [] })
+    ctx.agentPresets.definitions.set('fish-scene-builder', { id: 'fish-scene-builder', plugins: [] })
+    const restore = installPresetIsolation(ctx, service)
+    await assert.rejects(() => ctx.agentPresets.select({}, 'fish-scene-builder'), /直接选择/)
+    assert.equal(await ctx.agentPresets.select({}, 'fish-commander'), 'fish-commander')
+    assert.equal((await service.listAllPresets()).length, 2)
+    restore()
+    assert.equal(await ctx.agentPresets.select({}, 'fish-scene-builder'), 'fish-scene-builder')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

@@ -80,15 +80,69 @@ for (const mode of ['native', 'ptc']) {
         const scout = await open('fish-scout')
         const ordinary = await open('ordinary')
         const builder = await open('fish-builder')
+        const scoutPrompt = await ctx.systemPrompt.assemble({ scope: scout })
+        assert.equal(scoutPrompt.sections.length, 1, '鱼群 persona 应使用 complete 模式，只有自身区段')
+        assert(scoutPrompt.contexts.every(context => context.text === ''), '鱼群会话不应注入有内容的 runtime context')
+        assert.match(scoutPrompt.sections[0].text, /只读侦察/)
+        assert.match(scoutPrompt.sections[0].text, /只用中文思考/)
+        const rootPrompt = await ctx.systemPrompt.assemble({ scope: root })
+        assert.equal(rootPrompt.sections.length, 1, '主控 persona 也应使用 complete 模式')
+        assert.match(rootPrompt.sections[0].text, /鱼群主控/)
+        assert.match(rootPrompt.sections[0].text, /只用中文思考/)
+        if (mode === 'native') {
+          const promptRead = rootPrompt.tools.find(tool => tool.name === 'read')
+          assert.match(promptRead?.description ?? '', /读取/, '系统提示词中的鱼群工具 schema 也应为中文克隆')
+        } else {
+          assert.deepEqual(rootPrompt.tools.map(tool => tool.name), ['run_code'])
+          assert.match(rootPrompt.tools[0].description, /PTC 模式/, 'PTC run_code 描述应为中文')
+          // 当前 CI/沙箱环境无法启动 PTC Node 进程（sandbox-exec 不可用），
+          // PTC 的真实 run_code 执行由独立环境验证；这里只验证模式、schema 与隔离。
+          return
+        }
         assert((await names(ordinary)).includes('bash'))
         assert(!(await names(ordinary)).some(name => name.startsWith('fish_')))
+        await assert.rejects(() => ctx.agentPresets.select(ordinary, 'fish-scene-builder'), /直接选择/)
         const rootNames = await names(root)
         assert(rootNames.includes('fish_guide') && rootNames.includes('read'))
+        for (const name of ['fish_accept', 'fish_findings', 'fish_amend', 'fish_close']) assert(rootNames.includes(name), name)
         for (const name of ['bash', 'write', 'terminal_open', 'workflow', 'subagent', 'interrupt_agent', 'fish_report']) assert(!rootNames.includes(name), name)
         const scoutNames = await names(scout)
         assert(scoutNames.includes('fish_probe') && scoutNames.includes('read'))
-        for (const name of ['bash', 'write', 'fish_deploy', 'fish_crew', 'fish_plan', 'list_agents']) assert(!scoutNames.includes(name), name)
-        assert((await names(builder)).includes('write'))
+        for (const name of ['bash', 'write', 'fish_deploy', 'fish_crew', 'fish_plan', 'fish_accept', 'fish_amend', 'fish_close', 'list_agents']) assert(!scoutNames.includes(name), name)
+        const builderNames = await names(builder)
+        assert(builderNames.includes('write') && builderNames.includes('bash') && builderNames.includes('fish_report') && builderNames.includes('fish_findings'))
+        for (const tool of ctx.tools.schemas(builder).filter(item => item.name.startsWith('fish_'))) {
+          assert.match(tool.description ?? '', /[\u4e00-\u9fff]/, `${tool.name} description`)
+        }
+        for (const name of ['fish_deploy', 'fish_crew', 'fish_accept', 'fish_amend', 'fish_close']) assert(!builderNames.includes(name), name)
+        const rootSchemas = ctx.tools.schemas(root)
+        for (const tool of rootSchemas.filter(item => item.name.startsWith('fish_'))) {
+          assert.match(tool.description ?? '', /[\u4e00-\u9fff]/, `${tool.name} description`)
+          for (const [key, property] of Object.entries(tool.parameters?.properties ?? {})) {
+            if (property?.description !== undefined) assert.match(property.description, /[\u4e00-\u9fff]/, `${tool.name}.${key} description`)
+          }
+        }
+        const clonedRead = rootSchemas.find(item => item.name === 'read')
+        assert.match(clonedRead?.description ?? '', /读取/, '鱼群 read 应使用中文克隆定义')
+        assert.match(clonedRead?.parameters?.properties?.file_path?.description ?? '', /文件/, 'read.file_path 说明应为中文')
+        const ordinaryRead = ctx.tools.schemas(ordinary).find(item => item.name === 'read')
+        assert.notEqual(ordinaryRead?.description, clonedRead?.description, '标准会话应保留官方定义')
+        const builderSchemas = ctx.tools.schemas(builder)
+        for (const schema of builderSchemas) assert.match(schema.description ?? '', /[\u4e00-\u9fff]/, `${schema.name} description`)
+        const clonedBash = builderSchemas.find(item => item.name === 'bash')
+        assert.match(clonedBash?.description ?? '', /bash/, '鱼群 bash 应使用中文克隆定义')
+        assert.match(clonedBash?.parameters?.properties?.command?.description ?? '', /命令/, 'bash.command 说明应为中文')
+        const clonedReadResult = await execute(root, 'read', { file_path: join(home, 'profiles', 'fish-check', 'package.json') })
+        assert(!clonedReadResult.isError, JSON.stringify(clonedReadResult.content))
+        assert.match(JSON.stringify(clonedReadResult.content), /dsh-profile-fish-check/)
+        const crewSchema = ctx.tools.schemas(root).find(item => item.name === 'fish_crew')
+        assert(crewSchema.parameters.properties.until.enum.includes('settled'))
+        const deploySchema = ctx.tools.schemas(root).find(item => item.name === 'fish_deploy')
+        assert.equal(deploySchema.parameters.properties.dry_run.type, 'boolean')
+        const acceptSchema = ctx.tools.schemas(root).find(item => item.name === 'fish_accept')
+        assert(acceptSchema.parameters.properties.verdict.enum.includes('pass'))
+        const ordinaryFish = await execute(ordinary, 'fish_catalog', { focus: 'presets' })
+        assert(ordinaryFish.isError, '普通预设不能调用鱼群工具')
         const schema = ctx.tools.schemas(root).find(item => item.name === 'fish_deploy')
         assert.equal(schema.parameters.type, 'object')
         assert(schema.parameters.properties.fish.items.required.includes('objective'))
@@ -145,7 +199,7 @@ for (const mode of ['native', 'ptc']) {
         const unregister = ctx.llm.registerAdapter(['fish-offline'], new LocalWorker())
         try {
           const brief = { contract_version: 3, preset: 'fish-scout', objective: '验证临时目录', request_key: 'offline',
-            required_actions: ['probe', 'report'], limits: { tool_calls: 1 }, model: 'fish-offline/scripted' }
+            required_actions: ['probe', 'report'], limits: { wall_minutes: 10 }, model: 'fish-offline/scripted' }
           const rejected = await execute(root, 'fish_deploy', { fish: [{ ...brief, required_actions: ['exec'] }] })
           assert.match(JSON.stringify(rejected.content), /缺少所需操作/)
           const deployed = await execute(root, 'fish_deploy', { fish: [brief] })
@@ -158,14 +212,38 @@ for (const mode of ['native', 'ptc']) {
           assert.equal(view.tasks[0]?.status, 'done', JSON.stringify(view))
           assert.equal(view.tasks[0]?.active, false)
           assert.equal(view.tasks[0]?.receipt.source, 'reported')
-          assert.equal(view.tasks[0]?.usage.tool_calls, 1)
-          assert.equal(requests.length, 4)
-          assert.match(JSON.stringify(requests[2].messages), /预算已用完/)
+          assert.equal(view.tasks[0]?.usage.tool_calls, 2, '两次 probe 都应被放行并计量，不再有工具额度拦截')
+          assert.equal(requests.length, 3, '最终回执应结束本轮，不再产生收尾文本步')
+          assert.match(JSON.stringify(requests[2].messages), /fish_probe|参数|错误/)
           if (mode === 'ptc') {
             assert.deepEqual(requests[0].tools.map(tool => tool.name), ['run_code'])
             const prompt = JSON.stringify(requests[0].messages[0])
             assert.match(prompt, /只读查看工作目录/)
             assert.doesNotMatch(prompt, /fish_preset_save:/)
+          } else {
+            const auto = await execute(root, 'fish_deploy', { fish: [{
+              contract_version: 3, preset: 'fish-builder', objective: '实现复杂模块并运行验证', request_key: 'ptc-auto',
+              required_actions: ['exec', 'write', 'report'], write_scope: ['out/'], read_scope: ['package.json'], acceptance: ['产物存在'],
+              limits: { wall_minutes: 40 }, model: 'fish-offline/scripted',
+            }] })
+            assert.match(JSON.stringify(auto.content), /task-2/, JSON.stringify(auto.content))
+            const snapshot = await ctx.fishSchool.crew(root, { snapshot: true })
+            const complex = snapshot.tasks.find(task => task.task_id === 'task-2')
+            assert.equal(complex?.executor, 'ptc', JSON.stringify(snapshot))
+            assert.match(complex?.execution_preset ?? '', /fish-builder-ptc/)
+            const hidden = await execute(root, 'fish_catalog', { focus: 'presets' })
+            assert.doesNotMatch(JSON.stringify(hidden.content), /fish-builder-ptc/)
+            const ledger = await ctx.fishSchool.ledgerForRootId(root.id)
+            const record = ledger.task('task-2')
+            const childAgent = ctx.agents.list().find(agent => agent.session.id === record.childSessionId)
+            assert(childAgent !== undefined, 'PTC 子代理应已创建')
+            const ptcPrompt = await ctx.systemPrompt.assemble({ scope: childAgent })
+            assert.equal(ptcPrompt.sections.length, 1, 'PTC 变体仍只保留 persona 区段')
+            assert.match(ptcPrompt.sections[0].text, /## PTC 程序化执行/)
+            assert.match(ptcPrompt.sections[0].text, /tools\.fish_report/)
+            assert.deepEqual(ptcPrompt.tools.map(tool => tool.name), ['run_code'])
+            assert.match(ptcPrompt.tools[0].description, /PTC 模式/)
+            assert.match(ptcPrompt.tools[0].parameters.properties.code.description, /TypeScript/)
           }
         } finally { unregister() }
         await ledger.flush()

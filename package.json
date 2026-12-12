@@ -1,22 +1,26 @@
 {
   "name": "@local/dsh-fish-school",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "鱼群战术：主控代理切分任务、按需创建专属子代理 preset、派发并审查，从而把大任务交给一整个鱼群完成。",
   "exports": {
     ".": "./index.js",
+    "./client": "./lib/client.js",
     "./tools": "./tools/index.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json",
-    "./worker": "./worker/index.js"
+    "./worker": "./worker/index.js",
+    "./ptc": "./ptc/index.js"
   },
   "files": [
     "index.js",
     "lib",
+    "lib/client.js",
     "tools",
     "worker",
+    "ptc",
     "prompts",
     "skills",
     "cordis.patch.yml",
@@ -28,6 +32,15 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ],
+      "platform": "web",
+      "immediately": true
     }
   }
 }

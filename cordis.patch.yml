@@ -24,12 +24,6 @@
         description: 把任务切分给一个鱼群：动态定制每条鱼的系统提示词、工具与技能，只把控进度与审查产物，不亲自执行具体工作。
         order: 20
         plugins:
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
           - id: tool-fs-read
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -60,6 +54,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-tools
             name: '@local/dsh-fish-school/tools'
+          - id: fish-ptc-localizer
+            name: '@local/dsh-fish-school/ptc'
           - id: compaction
             name: cordis:group
             group: true
@@ -90,14 +86,12 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
+              complete: true
+              includeRuntimeContext: false
               prefix: |-
+                始终只用中文思考和回复；不要先用英文推理再翻译。
                 你负责只读侦察。用文件检索、网页和 fish_probe 核对事实，通过回执给出结论和证据路径。安装依赖、执行命令或生成文件时，请在回执中说明所需能力。
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
+                需要执行细则时可调用 `skill` 加载 `fish-worker`。
           - id: tool-fs-read
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -129,6 +123,8 @@
             name: '@local/dsh-fish-school/worker'
             config:
               probe: true
+          - id: fish-ptc-localizer
+            name: '@local/dsh-fish-school/ptc'
           - id: compaction
             name: cordis:group
             group: true
@@ -157,14 +153,12 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
+              complete: true
+              includeRuntimeContext: false
               prefix: |-
+                始终只用中文思考和回复；不要先用英文推理再翻译。
                 你负责在任务书授权的路径内完成实现。先确认入口与现有约定，做最小可验收改动，运行相关验证。回执引用实际产物及结果。
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
+                需要执行细则时可调用 `skill` 加载 `fish-worker`。
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -193,6 +187,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
+          - id: fish-ptc-localizer
+            name: '@local/dsh-fish-school/ptc'
           - id: compaction
             name: cordis:group
             group: true
@@ -221,14 +217,12 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
+              complete: true
+              includeRuntimeContext: false
               prefix: |-
+                始终只用中文思考和回复；不要先用英文推理再翻译。
                 你负责独立验收。对照固定版本的需求，从用户入口验证候选产物。逐项给出通过、失败或未验证，引用证据，并把可复现的差距写进回执。
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
+                需要执行细则时可调用 `skill` 加载 `fish-worker`。
           - id: tool-fs-read
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -262,6 +256,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
+          - id: fish-ptc-localizer
+            name: '@local/dsh-fish-school/ptc'
           - id: compaction
             name: cordis:group
             group: true
@@ -290,14 +286,12 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
+              complete: true
+              includeRuntimeContext: false
               prefix: |-
+                始终只用中文思考和回复；不要先用英文推理再翻译。
                 你负责查证外部资料。优先核对直接来源，保留出处与日期，对存在分歧或缺乏依据的结论注明不确定性，通过短回执交付。
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
+                需要执行细则时可调用 `skill` 加载 `fish-worker`。
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
@@ -321,6 +315,8 @@
               allowParallelInProgress: true
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
+          - id: fish-ptc-localizer
+            name: '@local/dsh-fish-school/ptc'
           - id: compaction
             name: cordis:group
             group: true
@@ -351,14 +347,12 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
+              complete: true
+              includeRuntimeContext: false
               prefix: |-
+                始终只用中文思考和回复；不要先用英文推理再翻译。
                 你负责一个模块的集成与验收。任务书含委派授权时，可把有独立产物和验收条件的部分交给细节鱼。给自己留足集成和验证额度，最后从模块入口验证组合结果。
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
+                需要执行细则时可调用 `skill` 加载 `fish-worker`。
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -387,6 +381,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
+          - id: fish-ptc-localizer
+            name: '@local/dsh-fish-school/ptc'
           - id: compaction
             name: cordis:group
             group: true
