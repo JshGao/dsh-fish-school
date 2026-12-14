@@ -54,8 +54,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-tools
             name: '@local/dsh-fish-school/tools'
-          - id: fish-ptc-localizer
-            name: '@local/dsh-fish-school/ptc'
+          - id: fish-native-registry
+            name: '@local/dsh-fish-school/native'
           - id: compaction
             name: cordis:group
             group: true
@@ -123,8 +123,8 @@
             name: '@local/dsh-fish-school/worker'
             config:
               probe: true
-          - id: fish-ptc-localizer
-            name: '@local/dsh-fish-school/ptc'
+          - id: fish-native-registry
+            name: '@local/dsh-fish-school/native'
           - id: compaction
             name: cordis:group
             group: true
@@ -187,8 +187,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
-          - id: fish-ptc-localizer
-            name: '@local/dsh-fish-school/ptc'
+          - id: fish-native-registry
+            name: '@local/dsh-fish-school/native'
           - id: compaction
             name: cordis:group
             group: true
@@ -256,8 +256,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
-          - id: fish-ptc-localizer
-            name: '@local/dsh-fish-school/ptc'
+          - id: fish-native-registry
+            name: '@local/dsh-fish-school/native'
           - id: compaction
             name: cordis:group
             group: true
@@ -315,8 +315,8 @@
               allowParallelInProgress: true
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
-          - id: fish-ptc-localizer
-            name: '@local/dsh-fish-school/ptc'
+          - id: fish-native-registry
+            name: '@local/dsh-fish-school/native'
           - id: compaction
             name: cordis:group
             group: true
@@ -381,8 +381,8 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: fish-worker
             name: '@local/dsh-fish-school/worker'
-          - id: fish-ptc-localizer
-            name: '@local/dsh-fish-school/ptc'
+          - id: fish-native-registry
+            name: '@local/dsh-fish-school/native'
           - id: compaction
             name: cordis:group
             group: true

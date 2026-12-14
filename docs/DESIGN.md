@@ -1,4 +1,4 @@
-# 鱼群战术 · 设计说明（v0.2 → v0.5）
+# 鱼群战术 · 设计说明（v0.2 → v0.6）
 
 本文记录 v0.2 的受管编排设计。v0.4 在其上补齐：语义事件等待（until/wake_on/coalesce_ms）、验收状态机（fish_accept/fish_findings/verdict）、任务续跑与补墙钟（fish_guide/fish_amend/fish_close）、候选哈希与交付门禁、快照读/追加写作用域、dry_run 预检、鱼群 preset 隔离与插件页只读预览。v0.5 增加：agent 作用域的同名中文工具克隆（实现复用官方工具）、persona `complete`/`includeRuntimeContext:false` 的系统提示词隔离、技能按需加载，以及按任务复杂度自动派生 PTC 变体（中文 `run_code` schema 与程序说明）。当前工具与任务书规则见 [项目说明](../README.md) 和 [工具目录](TOOL-CATALOG.zh.md)。
 
@@ -207,9 +207,17 @@ derived receipt:  { outcome(由 stopReason/文本推断), summary, source: 'deri
 - 父任务结束时不会自动中断未完成子任务；需要主控显式 `interrupt_agent`。
 - 原生 `delegate` 能力（`@deepseek-ai/dsh-tool-subagent`）绕过台账；受管角色应使用 worker 的 `fish_deploy`，模板中不再挂原生 delegate。
 - `fish_crew` 等待时长受工具/程序超时限制，超时后用同一修订号续读。
-- PTC 变体用 `complete` persona，PTC 自带的英文 SDK 系统提示词被抑制；中文程序说明由鱼群追加到 persona，`run_code` schema 由本地化插件改写。PTC 的真实程序执行依赖部署的 `ptc-runtime`；当前本机测试环境受 sandbox-exec 限制，只验证了 schema/提示词/隔离，程序执行需在可用沙箱环境验证。
+- PTC 变体使用 `complete` persona，将中文程序说明附加到角色提示中。插件通过 `PtcToolRegistry` 挂载独立的 `run_code`，读取当前作用域的 `bindings()`。模型只能直接调用该入口，程序内的工具仍经过任务权限和墙钟检查。
 - 鱼群子代理 preset 会注册到 AgentPresetRegistry，但客户端列表过滤 + Host `select` 拒绝使它们不出现在 DSH preset 选择器、也不能被会话直接选择；插件页提供只读预览。
 - 每个鱼群 agent 会拿到一套同名、plugin-owned 的中文工具克隆（实现复用官方工具，描述/参数/输出说明中文），在 agent 作用域 shadow 官方定义；标准会话不受影响。
-- 执行器按任务书 `executor` 选择：`native`、`ptc` 或 `auto`。`auto` 对受管工人、带 `exec` 且涉及多作用域/上下文，或带委派授权的任务派生 PTC 变体；变体追加 `tool-executor-ptc`、中文 PTC 说明与中文 `run_code` schema，且对 preset 选择器、catalog、预览隐藏。PTC 的 `run_code` 是保留工具，内部调用仍走鱼群工具克隆、写作用域与墙钟守卫。
+- 任务书支持 `native`、`ptc` 和 `auto`。自动模式按任务复杂度和授权选择注册表。PTC 变体不会出现在预设选择器、目录或插件预览中。
 - 鱼群 persona 使用 `complete: true` 与 `includeRuntimeContext: false`，且不挂载 time/instructions，拒绝其他系统提示词区段注入；技能按需通过 `skill` 加载。
 - 修改插件代码需要重启 DSH 进程才能加载新的 JS 模块世代。
+
+## v0.6 与 DSH 0.3
+
+通过 `scopeParentOf(agent)` 识别预设所属作用域。普通会话在枚举工具前直接返回。鱼群预设使用独立的 Native 或 PTC 注册表，在同一个注册表中按定义身份区分预设贡献与全局贡献。工具重载时移除失效克隆，再根据当前定义重建允许列表。
+
+委派工具通过 `tools.include()` 提供同步的 `get` 和 `getAll`。当子会话尚未登记、授权不存在或回执已经提交时，查询不提供委派工具。调用时仍由服务依据任务台账核对授权。
+
+派生 PTC 预设时，插件读取 `agentPresets.readDocument()` 并用 Cordis 的 `parseEntryYaml()` 解析。运行测试覆盖真实 Web 会话、Native 和 PTC 派工、工具隔离、真实程序调用及最终回执。

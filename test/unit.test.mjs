@@ -27,7 +27,7 @@ import { SpecStore } from '../lib/store.js'
 import { installPresetIsolation, isFishSubagentPreset } from '../lib/preset-scope.js'
 import { cloneToolDefinition, isCloneableTool } from '../lib/tool-clone.js'
 import { buildPtcGuide } from '../lib/ptc-guide.js'
-import { apply as applyPtcLocalizer } from '../ptc/index.js'
+import { apply as applyPtcRegistry } from '../ptc/index.js'
 
 /** 模拟 AgentPresetRegistry。 */
 class FakePresets {
@@ -137,7 +137,7 @@ function makeContext({ missingServices = [] } = {}) {
   registerFishTool({ tools: { register() {} } }, workerTool)
   const tools = {
     get() {},
-    definitions(definition) {
+    getAll(definition) {
       return (definition?.plugins ?? []).flatMap(row => {
         if (row.name === '@local/dsh-fish-school/worker') return [workerTool, ...(row.config?.probe ? [{ name: 'fish_probe' }] : [])]
         if (row.name === '@deepseek-ai/dsh-tool-fs') return ['read', ...(row.config?.write === false ? [] : ['write'])].map(name => ({ name }))
@@ -980,23 +980,54 @@ test('自动执行器按任务复杂度选择 PTC', () => {
   assert.equal(chooseExecutor({ requiredActions: ['exec'], inputs: ['a', 'b', 'c'] }, tools), 'ptc')
 })
 
-test('PTC 本地化插件把 run_code schema 改成中文', () => {
-  class PtcExecutor {
-    describe() {
-      return { schemas: [{ name: 'run_code', description: 'English', parameters: { type: 'object', properties: { code: { type: 'string', description: 'code' } } } }] }
+test('鱼群 PTC 只本地化自己的注册表，保留动态参数和运行时说明', async () => {
+  let program, mounted = 0, timeout = false
+  class PtcToolRegistry {
+    constructor(ctx, options) {
+      assert.equal(options.name, 'run_code')
+      assert.equal(options.host, 'bound')
+      program = {
+        name: options.name, description: options.description + ' runtime',
+        get parameters() {
+          return { type: 'object', properties: { code: { type: 'string' }, ...(timeout ? { timeoutMs: { type: 'number' } } : {}) } }
+        },
+      }
     }
+    get(name) { if (name === 'run_code') return program }
+    mountRoot() { mounted++ }
   }
-  const executor = new PtcExecutor()
-  let handler
-  const ctx = {
-    tools: { selectExecutor: agent => agent === 'fish-agent' ? executor : undefined },
-    on: (event, callback) => { if (event === 'agent/created') handler = callback; return () => {} },
-  }
-  applyPtcLocalizer(ctx)
-  handler({ agent: 'fish-agent' })
-  const out = executor.describe()
-  assert.match(out.schemas[0].description, /PTC 模式/)
-  assert.match(out.schemas[0].parameters.properties.code.description, /TypeScript/)
+  let dispose
+  await applyPtcRegistry({
+    loader: { async import(id) {
+      if (id === '@deepseek-ai/dsh-scope') return { scopeOf: () => ({}) }
+      assert.equal(id, '@deepseek-ai/dsh-tool-registry-ptc')
+      return { PtcToolRegistry }
+    } },
+    effect(init) { dispose = init() },
+  })
+  assert.equal(mounted, 1)
+  assert.match(program.description, /PTC 模式.*runtime/)
+  assert.match(program.parameters.properties.code.description, /TypeScript/)
+  assert(!program.parameters.properties.timeoutMs)
+  timeout = true
+  assert.match(program.parameters.properties.timeoutMs.description, /毫秒/)
+  dispose()
+})
+
+test('按当前会话同步查询委派权限，授权收回后下次查询即隐藏工具', () => {
+  const agent = {}, preset = {}, other = {}
+  let grant = false, source
+  const ctx = { tools: { include(value) { source = value } } }
+  const tool = { name: 'fish_deploy' }
+  registerFishTool(ctx, tool, { when: view => view.agent === agent && grant }, preset)
+  assert.deepEqual(source.getAll(preset), [tool])
+  assert.deepEqual(source.getAll(agent), [])
+  assert.equal(source.get('fish_deploy', agent), undefined)
+  grant = true
+  assert.equal(source.get('fish_deploy', agent), tool)
+  assert.deepEqual(source.getAll(other), [])
+  grant = false
+  assert.deepEqual(source.getAll(agent), [])
 })
 
 test('任务书渲染执行器选择', () => {
@@ -1009,7 +1040,9 @@ test('PTC 中文说明包含 run_code 与实际挂载的工具', () => {
   assert.match(guide, /run_code/)
   assert.match(guide, /tools\.bash/)
   assert.match(guide, /tools\.fish_report/)
-  assert.doesNotMatch(guide, /not-a-tool/)
+  assert.doesNotMatch(guide, /not-a-tool|tools\.glob|return \{/)
+  assert.match(guide, /inspect\(/)
+  assert.doesNotMatch(buildPtcGuide(['read']), /tools\.fish_report/)
 })
 
 test('生成的鱼群 preset 使用 complete persona 且不挂载提示词注入插件', () => {
@@ -1048,6 +1081,35 @@ test('工具克隆保留同名执行并中文化说明', async () => {
   assert.equal(isCloneableTool({ name: 'run_code' }), false)
 })
 
+test('DSH 0.3 通过 getAll 创建普通会话，并只对鱼群会话应用预设限制', () => {
+  const handlers = new Map()
+  const restrictions = []
+  const preset = {}
+  const fishTool = { name: 'fish_catalog' }
+  const tools = {
+    getAll(scope) { return scope === commander || scope === preset ? [fishTool] : [] },
+    get() {},
+    register() { return () => {} },
+    restrict({ allow }) { restrictions.push(allow); return () => {} },
+    guard() { return () => {} },
+  }
+  const ordinary = { ctx: { tools } }
+  const commander = { ctx: { tools } }
+  const ctx = {
+    tools,
+    agents: { list: () => [] },
+    on(event, handler) { handlers.set(event, handler) },
+    effect() {},
+  }
+  registerFishTool(ctx, fishTool, {}, preset)
+  installToolIsolation(ctx, agent => agent === commander ? preset : {})
+  const created = handlers.get('agent/created')
+  created({ agent: ordinary })
+  assert.deepEqual(restrictions, [])
+  created({ agent: commander })
+  assert.deepEqual(restrictions, [['fish_catalog']])
+})
+
 test('插件重载时 fish 工具重新就绪会补建工具隔离', async () => {
   const presetScope = { key: 'fish-preset' }
   const fishDef = {
@@ -1062,7 +1124,7 @@ test('插件重载时 fish 工具重新就绪会补建工具隔离', async () =>
   const guards = []
   const tools = {
     // 只有 preset 作用域贡献 fish 工具；agent 视图是从该作用域继承出来的。
-    definitions(scope) {
+    getAll(scope) {
       if (scope !== presetScope && scope !== agent) return []
       return fishReady ? [fishDef] : []
     },
@@ -1089,22 +1151,25 @@ test('插件重载时 fish 工具重新就绪会补建工具隔离', async () =>
     effect() { return () => {} },
   }
   registerFishTool(ctx, fishDef, {}, presetScope)
-  installToolIsolation(ctx)
+  installToolIsolation(ctx, () => presetScope)
   assert.equal(restrictions.length, 1)
   assert.deepEqual(restrictions[0].allow, ['fish_catalog'])
+  assert.equal(guards[0]({ name: 'fish_catalog', definition: { origin: fishDef } }), undefined)
+  assert.match(guards[0]({ name: 'fish_catalog', definition: { ...fishDef } }), /执行范围/)
 
-  // 模拟插件重载：旧 mask 随旧实例释放，新实例启动时 fish 工具暂时不可见。
+  // 重载时标记暂时消失，此时不允许任何继承工具。
   fishReady = false
-  installToolIsolation(ctx)
-  assert.equal(restrictions.length, 1)
+  for (const handler of handlers.get('tools/change') ?? []) handler()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(restrictions.at(-1).allow, [])
 
   // fish 工具重新注册后，tools/change 必须补建隔离，而不是让主控永久看到全局工具。
   fishReady = true
   for (const handler of handlers.get('tools/change') ?? []) handler()
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(restrictions.length, 2)
-  assert.deepEqual(restrictions[1].allow, ['fish_catalog'])
-  assert.equal(guards.length, 2)
+  assert.equal(restrictions.length, 3)
+  assert.deepEqual(restrictions.at(-1).allow, ['fish_catalog'])
+  assert.equal(guards.length, 3)
 })
 
 test('鱼群子代理 preset 识别与主控入口保留', async () => {

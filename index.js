@@ -21,7 +21,10 @@ export function apply(ctx, config = {}) {
   const settings = validateConfig(config)
   const service = new FishSchoolService(ctx, settings)
   ctx.provide('fishSchool', service)
-  ctx.inject(['agents', 'agentPresets', 'tools'], installToolIsolation)
+  ctx.inject(['agents', 'agentPresets', 'tools', 'loader'], async scope => {
+    const { scopeParentOf } = await scope.loader.import('@deepseek-ai/dsh-scope')
+    installToolIsolation(scope, scopeParentOf)
+  })
   // Host 侧兜底：鱼群子代理 preset 不能被会话直接选择；客户端列表另行过滤。
   ctx.inject(['agentPresets'], (scope) => {
     const restore = installPresetIsolation(scope, service, settings.presetPrefix)

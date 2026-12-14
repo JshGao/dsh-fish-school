@@ -1,6 +1,6 @@
 # 鱼群战术 · Fish School
 
-DeepSeek Harness 的多代理预设。主控把用户目标拆成可验收的任务，工人负责调查、制作和验证，模块负责人可以在授权内继续拆分。内置角色和自建角色共用任务台账。当前版本为 0.5.0。
+DeepSeek Harness 的多代理预设。主控把用户目标拆成可验收的任务，工人负责调查、制作和验证，模块负责人可以在授权内继续拆分。内置角色和自建角色共用任务台账。当前版本为 [0.6.0](CHANGELOG.md)。
 
 ## 安装
 
@@ -8,8 +8,15 @@ DeepSeek Harness 的多代理预设。主控把用户目标拆成可验收的任
 
 ### 前置条件
 
-- DeepSeek Harness `0.2.2` 或更新（开发与验证使用 `0.2.2-rc.5`），Node.js `24.9` 或更新（DSH 自身的要求）。
+- 支持 [DeepSeek Harness 0.3.0-rc.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1) 起的 0.3 系列（`>=0.3.0-rc.1 <0.4.0-0`）。DSH 0.2 用户请停留在鱼群战术 0.5.0。
+- Node.js 需满足 `^24.22.3 || >=26.13.1`。本版使用 DSH 0.3.0-rc.1 和 Node.js 26.15.0 验证。
 - 标准 `web` profile 已包含浏览器半侧所需的 remotes、设置页与插件管理客户端包，无需额外依赖。
+
+### 从 0.5.0 升级
+
+先确认 DSH 与 Node.js 满足上面的版本要求。使用 `link:` 安装时，在原仓库目录更新源码后重启 DSH Web。下载源码压缩包安装时，在插件页选择解压后含有 `package.json` 的目录。无需清空会话、任务台账或自建预设。
+
+升级完成后，先新建一个标准会话，再新建一个 `fish-commander` 会话。标准会话保留 DSH 的工具，主控应能看到 `fish_catalog` 和 `fish_deploy`。
 
 ### 方式一：从插件页安装（推荐）
 
@@ -144,7 +151,7 @@ DSH 按会话组装工具目录。鱼群角色保留其预设显式挂载的文�
 
 ## 工具隔离与鱼群专用定义
 
-插件工具只在鱼群 preset 的 scope 内注册，普通 DSH preset 的工具目录不会出现任何 `fish_*`；鱼群 preset 只能看到自己显式挂载的工具，切换 preset 时会重新计算 allow-list。插件重载或预设切换的窗口里，如果已存活 agent 暂时找不到鱼群工具标记，会先记入待同步集合，在下一次工具变化时补建隔离，避免全局工具泄漏。`run_code` 只作为 PTC 传输层，内层调用仍经过同一套权限、写作用域与墙钟检查。
+插件工具只在鱼群 preset 的 scope 内注册，普通 DSH preset 的工具目录不会出现任何 `fish_*`；鱼群 preset 只能看到自己显式挂载的工具，切换 preset 时会重新计算 allow-list。工具重载期间如果鱼群标记暂时消失，插件会撤销旧克隆、暂停继承工具，待工具重新注册后恢复对应权限。`run_code` 只作为 PTC 传输层，内层调用仍经过同一套权限、写作用域与墙钟检查。
 
 鱼群预设仍然复用 DSH 官方工具的实现，但插件会在 agent 作用域注册一套**同名、plugin-owned 的中文定义**：工具描述、参数说明、输出字段说明都翻译为中文，并 shadow 掉官方定义。标准 DSH 会话继续使用官方定义，两者互不影响；任务书、提示词和现有调用不需要改工具名。
 
@@ -156,7 +163,7 @@ DSH 按会话组装工具目录。鱼群角色保留其预设显式挂载的文�
 - `ptc`：强制使用 PTC，只能直接调用 `run_code`，其他工具从程序内 `tools.<工具名>({...})` 调用；
 - `auto`（默认）：受管工人、声明了 `exec`，且涉及至少两个作用域、上下文/输入信息较多，或带委派授权时，自动派生 PTC；只读侦察、轻量修补保持 Native。
 
-PTC 变体是隐藏的内部 preset：保留原 persona 与工具，追加 `tool-executor-ptc` 和中文 PTC 使用说明，`run_code` 的 schema 描述与参数说明由 `@local/dsh-fish-school/ptc` 本地化为中文，其他工具继续使用鱼群的中文克隆定义。变体不会出现在 preset 选择器、鱼群 `fish_catalog` 或插件页预览里；标准 DSH 会话不受影响。
+PTC 变体是隐藏的内部 preset。插件使用 DSH 0.3 的 `PtcToolRegistry` 在该预设内挂载 `run_code`，保留原有角色与实际获准的工具。中文说明由 `@local/dsh-fish-school/ptc` 提供，宿主仍会补充运行时与沙箱策略。程序中使用 `await` 调用工具、用 `inspect(...)` 查看结果。变体不会出现在 preset 选择器、鱼群 `fish_catalog` 或插件页预览里；标准 DSH 会话不受影响。
 
 PTC 变体仍使用 `complete` persona，所以 PTC 自带的英文 SDK 系统提示词区段不会注入；中文说明直接写在 persona 里。`run_code` 内部调用沿用同一套工具、写作用域、墙钟和并发限制。
 
@@ -194,6 +201,12 @@ PTC 变体仍使用 `complete` persona，所以 PTC 自带的英文 SDK 系统�
 
 ## 运行测试
 
-`node --test test/unit.test.mjs test/client.test.mjs` 运行离线流程回归（服务、等待、验收、作用域与浏览器半侧过滤）。`DSH_TEST_INSTALL` 设为已安装的 `@deepseek-ai/dsh/package.json` 绝对路径后，运行 `node --test test/dsh-runtime.test.mjs`。集成测试在临时 profile 中分别启动 Native 和 PTC，检查真实会话的权限、中文工具契约和工具调用，无需模型账户；PTC 需要当前环境允许 `sandbox-exec`。
+在仓库目录运行 `npm test`。未设置 `DSH_TEST_INSTALL` 时，测试只覆盖离线逻辑和客户端，跳过需要真实 DSH 的两项集成测试。发布前应指定已安装的 DSH 入口并确认没有跳过项。
+
+```bash
+DSH_TEST_INSTALL=/绝对路径/node_modules/@deepseek-ai/dsh/package.json npm test
+```
+
+集成测试在临时目录启动 DSH，使用内置模拟模型，无需登录或付费请求。Web 测试只监听本机随机端口。PTC 测试需要宿主能启动系统沙箱，会真实调用探测工具并提交测试回执。
 
 主控系统提示词位于 [prompts/commander.md](prompts/commander.md)。任务书示例及工人工作方法分别见 [主控手册](skills/fish-school/SKILL.md) 和 [工人手册](skills/fish-worker/SKILL.md)。完整工具目录与中文字段说明见 [工具目录](docs/TOOL-CATALOG.zh.md)。

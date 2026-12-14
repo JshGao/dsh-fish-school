@@ -161,7 +161,7 @@ export async function apply(ctx, config = {}) {
 
   const scopedRegister = await fishToolRegistrar(ctx)
   const register = definition => scopedRegister(definition, {
-    when: ({ agent }) => ctx.subagents.rootOf(agent).id === agent.id,
+    when: ({ agent }) => agent.session.header.origin !== 'subagent' && ctx.subagents.rootOf(agent).id === agent.id,
   })
 
   // ───────────────────────── fish_catalog ─────────────────────────
